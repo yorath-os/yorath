@@ -22,6 +22,8 @@ class Conversation(UUIDPk, CreatedAt, Base):
     __tablename__ = "conversations"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.principal_id"))
+    # a conversation stays in the Namespace it was started in: its history is that Namespace's data
+    namespace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("namespaces.id"))
     agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"))
     title: Mapped[str] = mapped_column(String(200), default="New conversation")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

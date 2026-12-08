@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from tests.fixtures.corpus import AGENTS_DIR, OWNER, REPLY
-from tests.fixtures.world import open_for_owner, register_model, seed_chat
+from tests.fixtures.world import PUBLIC_MODEL, open_for_owner, register_model, seed_chat
 from yorath.control.agents.loader import sync_agents_dir
 from yorath.control.journal import AuditEvent, AuditEventType, GenAI, SpanKind, TraceSpan
 from yorath.control.model import DataClass, ExecutionAttempt, ExecutionStatus, ModelProvider
@@ -69,17 +69,18 @@ async def test_chat_through_gateway_accounts_usage(make_app, session, tmp_path, 
 
 @pytest.mark.covers("INV-MOD-1")
 async def test_model_denied_by_context_class(make_app, session, tmp_path, backends):
-    api, app = await seed_chat(session, make_app, tmp_path, external_classes=[DataClass.PUBLIC])
+    api, app = await seed_chat(session, make_app, tmp_path, public_model=True)
     ctx = await open_for_owner(app, session)
     assert ctx.raise_class(DataClass.CONFIDENTIAL)
+    request = ChatRequest(model=PUBLIC_MODEL, messages=QUESTION)
     with pytest.raises(GatewayDenied) as denied:
-        await collect(app.state.model_gateway.chat(ctx, session, ChatRequest(messages=QUESTION)))
+        await collect(app.state.model_gateway.chat(ctx, session, request))
     assert denied.value.code == "model_denied" and "confidential" in denied.value.reason
     assert "no permitting policy" in denied.value.reason and backends.chat == []
     event = await session.scalar(select(AuditEvent).where(
         AuditEvent.execution_id == ctx.execution_id, AuditEvent.event_type == AuditEventType.POLICY_DENIED
     ))  # fmt: skip
-    assert event.model == "fake-chat" and event.data_class is DataClass.CONFIDENTIAL
+    assert event.model == "fake-public" and event.data_class is DataClass.CONFIDENTIAL
     assert not [s for s in (await session.scalars(select(TraceSpan).where(
         TraceSpan.execution_id == ctx.execution_id))).all() if s.kind is SpanKind.LLM]  # fmt: skip
     await api.aclose()
@@ -100,8 +101,9 @@ async def test_openrouter_provider_needs_key_from_secret_store(
     await sync_agents_dir(session, AGENTS_DIR)
     await register_model(session, "openrouter/default", ModelProvider.OPENROUTER, "openai/x",
                          [DataClass.PUBLIC, DataClass.INTERNAL])  # fmt: skip
-    ctx = await open_for_owner(app, session)
-    ctx.card = ctx.card.model_copy(update={"model": "openrouter/default"})
+    # research-agent (internal ceiling) has only openrouter/default bound so far: it is its default
+    ctx = await open_for_owner(app, session, "research-agent")
+    assert ctx.bindings.default_model == "openrouter/default"
     with pytest.raises(GatewayError, match="OpenRouter key"):
         await collect(app.state.model_gateway.chat(ctx, session, ChatRequest(messages=QUESTION)))
     await app.state.secrets.put("openrouter_api_key", "sk-or-test")

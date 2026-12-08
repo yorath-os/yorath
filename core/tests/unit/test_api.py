@@ -30,6 +30,7 @@ async def test_version_reports_manifest(app, client):
     m = app.state.manifest
     assert body["distribution"]["version"] == m.distribution.version
     assert body["images"] == m.images.model_dump()
+    assert body["namespace_gateway"]["mitmproxy"] == "12.3.1"
     assert body["schema_matches_manifest"] is True
     assert body["build"] == "test"
     assert body["plugins"] == []

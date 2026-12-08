@@ -14,7 +14,8 @@ import httpx
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yorath.control.cluster.placements import card_allows, target_of
+from yorath.control.cluster.placements import target_of
+from yorath.control.deployments.bindings import model_allows
 from yorath.control.journal import AuditEventType, Decision, GenAI, Journal, SpanKind
 from yorath.control.journal.events import llm_attributes
 from yorath.control.model import Execution, ExecutionStatus, ModelResource
@@ -24,6 +25,7 @@ from yorath.enforcement.gateway.context import ExecutionContext
 from yorath.enforcement.gateway.errors import GatewayDenied, GatewayError
 from yorath.enforcement.gateway.slots import Lease, SlotRouter
 from yorath.enforcement.gateway.tools import principal_entity
+from yorath.enforcement.namespaces import NotFound, ResourceKind, resolve
 from yorath.enforcement.pdp import AuthzRequest, EntityRef, PolicyDecisionPoint
 from yorath.runtime.llm import ChatChunk, ChatProvider, ChatRequest, ProviderError, ToolCall, Usage
 
@@ -82,12 +84,14 @@ class ModelGateway:
     async def resolve(
         self, ctx: ExecutionContext, session: AsyncSession, name: str | None
     ) -> ModelResource:
-        """A model from the agent's allowed list; any other name is denied, not substituted."""
-        wanted = name or ctx.card.model
-        if not card_allows(ctx.card.models, wanted):
+        """A model bound to the ``model`` slot of the run's Deployment, the first one without a
+        name; any other name is denied before the PDP and the provider, not substituted."""
+        models = ctx.bindings.models
+        wanted = name or ctx.bindings.default_model or ""
+        if not model_allows(models, wanted):
             reason = (
-                f"agent {ctx.agent.name} is allowed models {', '.join(ctx.card.models)}, "
-                f"requested {wanted}"
+                f"the Deployment of {ctx.agent.name} binds models {', '.join(models) or 'none'}, "
+                f"requested {wanted or 'none'}"
             )
             await self._journal.audit(
                 AuditEventType.POLICY_DENIED,
@@ -102,6 +106,17 @@ class ModelGateway:
             raise GatewayError(
                 "model_not_found", f"model {wanted} is not registered: yorath model list"
             )
+        try:  # an installation resource: only a live grant opens it to the run's Namespace
+            await resolve(
+                session, self._journal, ctx, ResourceKind.MODEL_RESOURCE, row.id, "invoke"
+            )
+        except NotFound:
+            raise GatewayDenied(
+                "model_not_granted",
+                f"model {wanted} is not granted to this Namespace",
+                action="call_model",
+                resource=wanted,
+            ) from None
         return row
 
     async def authorize(self, ctx: ExecutionContext, model: ModelResource) -> None:
@@ -112,10 +127,11 @@ class ModelGateway:
                 E.principal_ref(ctx.effective_principal),
                 "call_model",
                 EntityRef(type="Model", id=model.name),
+                namespace_id=ctx.namespace_id,
                 agent=ctx.agent.name,
                 context_class=ctx.context_class.rank,
             ),
-            [principal_entity(ctx), E.agent_entity(ctx.agent, ctx.card), E.model_entity(model)],
+            [principal_entity(ctx), E.agent_entity(ctx.agent, ctx.bindings), E.model_entity(model)],
             model=model.model_id,
             data_class=ctx.context_class,
             **ctx.audit_fields(),
@@ -241,6 +257,7 @@ class ModelGateway:
             ctx.execution_id,
             f"chat {model.model_id}",
             SpanKind.LLM,
+            namespace_id=ctx.namespace_id,
             attempt_id=ctx.attempt.id,
             agent_id=ctx.agent.id,
             model=model.model_id,

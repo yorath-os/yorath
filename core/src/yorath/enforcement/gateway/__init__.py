@@ -45,6 +45,9 @@ def install(app: Any) -> None:
         state.tools,
         state.pdp,
         state.journal,
+        sessions=state.sessions,
+        secrets=state.secrets,
+        mcp_http=lambda: state.mcp_http,
         timeout_seconds=state.manifest.gateway.tool_timeout_seconds,
     )
     state.model_slots = SlotRouter(
@@ -97,7 +100,9 @@ def _provider_factory(state: Any) -> ProviderFactory:
         except SecretStoreUnavailable:
             key = None
         if not key:
-            raise GatewayError("openrouter_key_missing", "OpenRouter key is not set (wizard step)")
+            raise GatewayError(
+                "openrouter_key_missing", "Set an OpenRouter key in System → Configuration"
+            )
         return OpenRouterChat(state.http, state.settings.openrouter_url, key)
 
     return factory

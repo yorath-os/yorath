@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from yorath.control.journal.events import AuditEventType
 from yorath.control.journal.models import AuditEvent, SpanKind, SpanStatus, TraceSpan
+from yorath.control.model.namespaces import DEFAULT_NAMESPACE_ID
 from yorath.db import utcnow
 
 FORBIDDEN_AUDIT_DETAILS = frozenset({"prompt", "messages", "input_messages", "output_messages"})
@@ -19,6 +20,12 @@ FORBIDDEN_AUDIT_DETAILS = frozenset({"prompt", "messages", "input_messages", "ou
 def new_span_id() -> str:
     """8 random bytes in hex, like an OTel span_id."""
     return secrets.token_hex(8)
+
+
+def stage_audit(session: AsyncSession, event_type: AuditEventType, **fields: Any) -> None:
+    """Record an event in the caller's transaction, without a ``Journal`` at hand (a change made
+    inside a sync or a recheck)."""
+    session.add(Journal._audit_event(event_type, fields))
 
 
 class Journal:
@@ -32,6 +39,7 @@ class Journal:
         name: str,
         kind: SpanKind,
         *,
+        namespace_id: uuid.UUID,
         attempt_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | None = None,
         model: str | None = None,
@@ -46,6 +54,7 @@ class Journal:
         """
         span = TraceSpan(
             trace_id=execution_id,
+            namespace_id=namespace_id,
             span_id=new_span_id(),
             parent_span_id=parent_span_id,
             name=name,
@@ -88,13 +97,28 @@ class Journal:
             )
             await s.commit()
 
-    async def audit(self, event_type: AuditEventType, **fields: Any) -> AuditEvent:
-        """One audit record. Prompts and messages are not accepted here."""
+    @staticmethod
+    def _audit_event(event_type: AuditEventType, fields: dict[str, Any]) -> AuditEvent:
         details = fields.get("details") or {}
         leaked = FORBIDDEN_AUDIT_DETAILS & set(details)
         if leaked:
             raise ValueError(f"the audit log does not store prompts: {sorted(leaked)}")
-        event = AuditEvent(event_type=event_type, **fields)
+        if "namespace_id" not in fields:
+            # an event of an Execution must name its Namespace: a forgotten one is an error, not
+            # a silent move to ``default``; installation events (logins, nodes) belong to default
+            if fields.get("execution_id") is not None:
+                raise ValueError("an Execution event needs namespace_id")
+            fields = {**fields, "namespace_id": DEFAULT_NAMESPACE_ID}
+        return AuditEvent(event_type=event_type, **fields)
+
+    def stage_audit(self, session: AsyncSession, event_type: AuditEventType, **fields: Any) -> None:
+        """Record an event in the same transaction as the audited change."""
+        event = self._audit_event(event_type, fields)
+        session.add(event)
+
+    async def audit(self, event_type: AuditEventType, **fields: Any) -> AuditEvent:
+        """Record an event in its own transaction."""
+        event = self._audit_event(event_type, fields)
         async with self._sessions() as s:
             s.add(event)
             await s.commit()

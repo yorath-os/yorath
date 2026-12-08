@@ -12,6 +12,8 @@ Policies are [Cedar](https://www.cedarpolicy.com/) rules checked in the Gateway 
 | Models and data classes | A model is called only if the data class in the request is allowed for it. Otherwise the call is blocked; the request is not switched to another model. |
 | Calls between agents | An agent calls only an allowed recipient, and the data class in the context is no higher than the recipient's ceiling. |
 
+Each [Namespace](namespaces.md) has its own copy of the policies, made from the built-in set when the Namespace is created; they decide only the runs of that Namespace. Before any policy, the Gateway checks that the resource belongs to the run's Namespace or is granted to it, so a policy never sees a resource of another Namespace.
+
 User rights are `permit` rules; agent and data restrictions are `forbid` rules, and a `forbid` always wins. So effective access is the intersection: **user ∩ agent ∩ data** — see [Who sees what](who-sees-what.md).
 
 ## Change a policy

@@ -6,6 +6,7 @@ import type { IconName } from './types'
  * License: the same as the project's (original work).
  */
 const PATHS: Record<IconName, string> = {
+  chevron: 'M9 6l6 6-6 6',
   desk: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
   agent: 'M7 8h10v10H7zM12 4v4M10 13h.01M14 13h.01',
   log: 'M5 5h14M5 10h14M5 15h9M5 20h6',
@@ -19,6 +20,7 @@ const PATHS: Record<IconName, string> = {
   tasks: 'M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2',
   search: 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4',
   check: 'M5 12l4 4 10-10',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
   close: 'M6 6l12 12M18 6L6 18',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   warn: 'M12 4l9 16H3zM12 10v4M12 17h.01',
@@ -44,6 +46,7 @@ export function Icon({ name, size = 'md', label, className }: IconProps) {
   const cls = ['a3-icon', size === 'sm' ? 'a3-icon--sm' : '', className ?? ''].filter(Boolean).join(' ')
   return (
     <svg
+      xmlns="http://www.w3.org/2000/svg"
       className={cls}
       viewBox="0 0 24 24"
       role={label ? 'img' : undefined}

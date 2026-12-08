@@ -1,19 +1,20 @@
 // Agent constraints are forbid: the intersection "user ∩ agent ∩ data".
+// The agent reaches a source only through a slot its Deployment bound to it (decision 48).
 // A Record is a member of its DataAsset, so `in` covers both documents and records.
 
-@id("agent-not-allowed-for-asset")
+@id("asset-not-bound-to-slot")
 forbid(
   principal,
   action in [Yorath::Action::"read_doc", Yorath::Action::"query_record"],
   resource
-) unless { resource in context.agent.allowed_data };
+) unless { context has slot && resource in context.slot.bound };
 
-@id("agent-class-ceiling")
+@id("slot-class-ceiling")
 forbid(
   principal,
   action in [Yorath::Action::"read_doc", Yorath::Action::"query_record"],
   resource
-) when { resource.class > context.agent.max_class };
+) when { context has slot && resource.class > context.slot.max_class };
 
 @id("agent-tool-not-allowed")
 forbid(principal, action == Yorath::Action::"use_tool", resource)

@@ -8,22 +8,19 @@ import {
   fetchAgents,
   fetchAgentSource,
   fetchConnected,
-  fetchKeyModels,
   fetchNodes,
   setAgentEnabled,
-  setAgentModel,
   type AgentInfo,
-  type KeyModel,
   type AgentSource,
-  type AgentTool,
   type ExecutionInfo,
 } from './api'
-import { asDataClass, dateTime, triggerLabel } from './format'
+import { BindingsEditor, DeploymentSection } from './Deployment'
+import { dateTime, triggerLabel } from './format'
 import { AgentsScreen, type AgentRow, type AgentStatus } from './screens/a3/AgentsScreen'
 import { TASK_STATUS, type TaskStatus } from './screens/a3/JournalScreen'
 import { Button } from './ui/Controls'
 import { DataTable } from './ui/DataTable'
-import { DataClassBadge, StatusBadge } from './ui/Indicators'
+import { StatusBadge } from './ui/Indicators'
 import { KeyValueList, Notice } from './ui/Lists'
 import { StateView } from './ui/StateView'
 import type { ScreenState } from './ui/types'
@@ -32,7 +29,6 @@ import { Window } from './ui/Window'
 const INSTALL_HINT = 'Create an agent with the button above: describe its goal and choose its sources.'
 
 const fmtCost = (usd: string | null) => (usd === null ? '—' : `$${Number(usd).toFixed(4)}`)
-const fmtTool = (t: AgentTool) => (t.targets.length ? `${t.name} → ${t.targets.join(', ')}` : t.name)
 
 function agentStatus(a: AgentInfo): AgentStatus {
   if (!a.enabled) return 'disabled'
@@ -63,74 +59,15 @@ function AgentText({ source }: { source: AgentSource | null }) {
 
 const CONNECTED_RUNTIMES = new Set(['openclaw', 'hermes'])
 
-// The model the agent uses (change field-fixes-0-7): any chat model of the catalog, OpenRouter included;
-// a connected agent can't take a model whose window is below its minimum
-function AgentModel({ agent, onChanged }: { agent: AgentInfo; onChanged: () => void }) {
-  const [catalog, setCatalog] = useState<KeyModel[]>([])
-  const [minContext, setMinContext] = useState(0)
-  const [value, setValue] = useState(agent.model ?? '')
-  const [note, setNote] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
-  const connected = CONNECTED_RUNTIMES.has(agent.runtime)
-  useEffect(() => {
-    const load = async () => {
-      const m = await fetchKeyModels()
-      setCatalog(m.status === 200 ? m.body : [])
-      if (connected) {
-        const c = await fetchConnected()
-        const spec = c.status === 200 ? c.body.find((a) => a.name === agent.name) : undefined
-        setMinContext(spec?.min_context ?? 0)
-      }
-    }
-    void load()
-  }, [agent.name, connected])
-  const fileModel = agent.revision?.card.model ?? 'local/default'
-  const save = async () => {
-    const r = await setAgentModel(agent.name, value || null)
-    if (r.status === 200) {
-      setNote({ tone: 'ok', text: `New requests go to ${value || fileModel}.` })
-      onChanged()
-    } else setNote({ tone: 'error', text: connectedError(r.status, r.body) })
-  }
-  return (
-    <section aria-label="Model">
-      <h3 className="a3-section-label">Model</h3>
-      <div className="a3-agent-actions">
-        <select
-          className="a3-input"
-          aria-label="Model"
-          value={value}
-          onChange={(e) => {
-            setValue(e.target.value)
-            setNote(null)
-          }}
-        >
-          <option value="">{fileModel} (the agent’s file)</option>
-          {catalog
-            .filter((m) => m.name !== fileModel)
-            .map((m) => (
-              <option key={m.name} value={m.name} disabled={m.context_length < minContext}>
-                {m.name}, {m.context_length.toLocaleString('en-US')} tokens
-                {m.external ? ', external: requests leave the server' : ''}
-                {m.context_length < minContext ? ` — needs ${minContext.toLocaleString('en-US')} tokens` : ''}
-              </option>
-            ))}
-        </select>
-        <Button onClick={() => void save()} disabled={value === (agent.model ?? '')}>
-          Save model
-        </Button>
-      </div>
-      {note && <Notice tone={note.tone === 'ok' ? 'info' : 'error'}>{note.text}</Notice>}
-    </section>
-  )
-}
-
 function AgentCard({
   agent,
+  agents,
   onClose,
   onForm,
   onChanged,
 }: {
   agent: AgentInfo
+  agents: AgentInfo[]
   onClose: () => void
   onForm: (mode: AgentFormMode) => void
   onChanged: () => void
@@ -138,6 +75,11 @@ function AgentCard({
   const connected = CONNECTED_RUNTIMES.has(agent.runtime)
   const [runs, setRuns] = useState<ExecutionInfo[] | null>(null)
   const [source, setSource] = useState<AgentSource | null>(null)
+  const [binding, setBinding] = useState(false)
+  // recipients for a slot of kind agent: other agents with an active Deployment here
+  const recipients = agents
+    .filter((a) => a.name !== agent.name && a.deployment?.status === 'active')
+    .map((a) => a.name)
 
   useEffect(() => {
     const load = async () => {
@@ -149,8 +91,6 @@ function AgentCard({
     void load()
   }, [agent.name])
 
-  const card = agent.revision?.card
-  const dataClass = asDataClass(card?.max_data_class)
   const summary =
     Object.entries(agent.executions.by_status)
       .map(([status, n]) => `${status} ${n}`)
@@ -170,17 +110,6 @@ function AgentCard({
                   ? `r${agent.revision.revision_no} · ${agent.revision.path}`
                   : 'no revision',
               },
-              {
-                key: 'Models',
-                value: card?.models.join(', ') || '—',
-                hint: `uses ${agent.model ?? card?.model ?? '—'}`,
-              },
-              { key: 'Tools', value: card?.tools.map(fmtTool).join(', ') || '—' },
-              { key: 'Sources', value: card?.data.join(', ') || '—' },
-              {
-                key: 'Class ceiling',
-                value: dataClass ? <DataClassBadge dataClass={dataClass} /> : (card?.max_data_class ?? '—'),
-              },
               ...(agent.service_account
                 ? [{ key: 'Service account', value: agent.service_account.display_name }]
                 : []),
@@ -188,7 +117,18 @@ function AgentCard({
               { key: 'Cost', value: fmtCost(agent.cost_usd) },
             ]}
           />
-          <AgentModel agent={agent} onChanged={onChanged} />
+          {binding ? (
+            <BindingsEditor
+              agent={agent}
+              agents={recipients}
+              onDone={() => {
+                setBinding(false)
+                onChanged()
+              }}
+            />
+          ) : (
+            <DeploymentSection agent={agent} onEdit={() => setBinding(true)} />
+          )}
           {connected ? (
             <ConnectedSection name={agent.name} onChanged={onChanged} />
           ) : (
@@ -295,9 +235,12 @@ function AgentCard({
 export default function Agents({
   selected,
   onSelect,
+  owner = true,
 }: {
   selected?: string
   onSelect: (name: string | null) => void
+  // an admin of the Namespace manages Deployments here; connecting agents is the owner's
+  owner?: boolean
 }) {
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [state, setState] = useState<ScreenState>({ kind: 'loading' })
@@ -379,6 +322,7 @@ export default function Agents({
     return (
       <AgentCard
         agent={agent}
+        agents={agents}
         onClose={() => onSelect(null)}
         onForm={setForm}
         onChanged={() => void reload()}
@@ -401,8 +345,8 @@ export default function Agents({
         emptyDescription={INSTALL_HINT}
         onInstall={() => setForm({ kind: 'new' })}
         installLabel="Create agent"
-        secondaryAction={{ label: 'Connect agent', onClick: () => setConnecting(true) }}
-        footer={<OutsideAgents />}
+        secondaryAction={owner ? { label: 'Connect agent', onClick: () => setConnecting(true) } : undefined}
+        footer={owner ? <OutsideAgents /> : undefined}
       />
     </>
   )

@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.9.1](https://github.com/yorath-os/yorath/compare/v0.8.0...v0.9.1) (2026-12-08)
+
+
+### style
+
+* **web:** format two test files
+
+## [0.9.0](https://github.com/yorath-os/yorath/compare/v0.8.0...v0.9.0) (2026-12-08)
+
+
+### Features
+
+* **core:** accept the keys of a Namespace only through its gateway
+* **core:** add namespaces, deployments with slots and the tool catalog
+* **core:** add the Namespace egress gateway
+* **core:** let a Namespace admin list and revoke its API keys
+* **core:** let an API key of any Namespace call the models granted to it
+* **core:** list the last refusals of a resource request
+* **core:** list the models of a Namespace with their data classes
+* **core:** refuse a key of another Namespace at the Namespace gateway
+* **web:** collapse menu sections and count waiting requests on the tab
+* **web:** manage provider keys and the OpenRouter model in Configuration
+* **web:** manage the gateway, models and keys of a Namespace in the panel
+
+
+### Bug fixes
+
+* **web:** make the selected tab and chips readable on the dark theme
+* **web:** show an idle agent in green
+* **web:** start a chat with any chat agent of the Namespace
+
+## [0.8.1](https://github.com/yorath-os/yorath/compare/v0.8.0...v0.8.1) (2026-11-20)
+
+
+### Bug fixes
+
+* **core:** stop an agent's container gracefully before recreating it
+* **web:** give every command and key in the panel its own copy button
+* **web:** make the mark and icons valid as standalone SVG images
+* **web:** split the certificate commands and put copy in the code corner
+
 ## [0.8.0](https://github.com/yorath-os/yorath/compare/v0.7.0...v0.8.0) (2026-11-16)
 
 

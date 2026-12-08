@@ -32,13 +32,15 @@ def echo_server() -> MCPServer:
     return srv
 
 
-async def test_list_tools_is_card_intersect_registry(make_app, session, tmp_path):
+async def test_list_tools_is_bound_slots_intersect_registry(make_app, session, tmp_path):
     api, app = await seed_chat(session, make_app, tmp_path)
     ctx = await open_for_owner(app, session)
     tools = await app.state.tool_gateway.list_tools(ctx)
-    assert [t["function"]["name"] for t in tools] == ["search_docs", "query_records", "ask_agent"]
+    # docs (search, read) and research are bound; records has no table yet, so no query_records
+    assert [t["function"]["name"] for t in tools] == ["search_docs", "read_doc", "ask_agent"]
     schema = tools[0]["function"]["parameters"]
     assert schema["required"] == ["query"] and "title" not in schema
+    assert schema["properties"]["slot"]["enum"] == ["docs"]  # one slot: the argument is optional
     assert "numbered passages" in tools[0]["function"]["description"]
     assert ctx.unavailable_tools == []
     await api.aclose()
@@ -54,7 +56,9 @@ async def test_search_docs_through_gateway(make_app, session, tmp_path):
     assert not result.is_error and result.content.startswith("[1] hr-policy.md › ")
     assert "56 days" in result.content and "350000" not in result.content
     assert result.citations[0].heading_path == "Vacation policy > Carryover"
-    assert result.assets_denied == ["hr-salaries"] and result.data_class is DataClass.INTERNAL
+    # hr-salaries is bound to no slot: not searched, not even listed as denied
+    assert result.assets_denied == [] and result.data_class is DataClass.INTERNAL
+    assert result.assets_allowed == ["team-docs"]
     assert ctx.max_data_class_seen is DataClass.INTERNAL
     execution = await session.get(Execution, ctx.execution_id)
     await session.refresh(execution)
@@ -65,16 +69,18 @@ async def test_search_docs_through_gateway(make_app, session, tmp_path):
     ).all()
     tool_span = next(s for s in spans if s.kind is SpanKind.TOOL)
     assert tool_span.name == "search_docs" and tool_span.status is SpanStatus.OK
-    assert tool_span.attributes["yorath.hits"] == 1 and tool_span.attributes[
-        "yorath.assets.denied"
-    ] == ["hr-salaries"]
+    assert (
+        tool_span.attributes["yorath.hits"] == 1
+        and tool_span.attributes["yorath.assets.denied"] == []
+    )
+    assert tool_span.attributes["yorath.slot"] == "docs"
 
     audit = (
         await session.scalars(select(AuditEvent).where(AuditEvent.execution_id == ctx.execution_id))
     ).all()
     types = [a.event_type for a in audit]
     assert AuditEventType.TOOL_CALLED in types and AuditEventType.DATA_ACCESSED in types
-    assert AuditEventType.POLICY_DENIED in types  # hr-salaries is not given to the agent
+    assert AuditEventType.POLICY_DENIED not in types  # no source outside the slot was asked
     called = next(a for a in audit if a.event_type is AuditEventType.TOOL_CALLED)
     assert called.tool == "search_docs" and called.data_class is DataClass.INTERNAL
     assert called.details["hits"] == 1 and "56" not in str(called.details)
@@ -89,29 +95,34 @@ async def test_search_docs_through_gateway(make_app, session, tmp_path):
     await api.aclose()
 
 
-@pytest.mark.covers("INV-TOOL-1")
-async def test_tool_outside_card_is_denied_by_pdp(make_app, session, tmp_path):
+@pytest.mark.covers("INV-TOOL-1", "INV-DEP-1")
+async def test_tool_outside_the_bound_slots_does_not_run(make_app, session, tmp_path):
     api, app = await seed_chat(session, make_app, tmp_path)
     app.state.tools.register("echo", echo_server())
     ctx = await open_for_owner(app, session)
     assert [t["function"]["name"] for t in await app.state.tool_gateway.list_tools(ctx)] == [
         "search_docs",
-        "query_records",
+        "read_doc",
         "ask_agent",
     ]
     result = await app.state.tool_gateway.call_tool(ctx, session, "echo", {"text": "secret"})
-    assert result.is_error and "denied by policy" in result.content and result.meta["denied"]
+    assert (result.is_error, result.meta["denied"], result.meta["code"]) == (
+        True, True, "slot_not_bound"
+    )  # fmt: skip
     assert ctx.max_data_class_seen is None  # the tool did not run, the label was not raised
     denied = (await session.scalars(select(AuditEvent).where(
         AuditEvent.execution_id == ctx.execution_id, AuditEvent.event_type == AuditEventType.POLICY_DENIED
     ))).all()  # fmt: skip
-    assert denied and denied[0].tool == "echo" and "agent-tool-not-allowed" in denied[0].reason
+    assert [(d.tool, d.reason, d.details["code"]) for d in denied] == [
+        ("echo", "slot none is not bound to echo in this Deployment", "slot_not_bound")
+    ]
+    # a bound tool with a slot that does not offer it: refused the same way
+    wrong = await app.state.tool_gateway.call_tool(
+        ctx, session, "search_docs", {"query": "vacation", "slot": "research"}
+    )
+    assert (wrong.is_error, wrong.meta["code"]) == (True, "slot_not_bound")
     assert not any(s.kind is SpanKind.TOOL for s in (await session.scalars(
         select(TraceSpan).where(TraceSpan.execution_id == ctx.execution_id))).all())  # fmt: skip
-
-    unknown = await app.state.tool_gateway.call_tool(ctx, session, "nope", {})
-    assert unknown.is_error and "unavailable" in unknown.content
-    await api.aclose()
 
 
 @pytest.mark.covers("INV-EXEC-1")

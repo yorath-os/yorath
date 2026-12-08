@@ -44,8 +44,8 @@ Example: the main node has no GPU, `node-2` has two cards.
 
 **Which model answers.** An agent or a client names a model. `local/default` is whatever the pointer
 says; a catalog name (`local/qwen3.5:9b`) is that model and nothing else. Through `/v1` every catalog
-model is available by name; an agent calls a catalog model if its file lists it (`models: [local/default,
-"local/*"]` allows all of them). The journal records both the requested name and the model and server
+model is available by name; an agent calls a catalog model if its Deployment binds it to the agent's
+`model` slot (`local/*` in that binding allows all of them, see [Deployments](../agents/deployments.md)). The journal records both the requested name and the model and server
 that actually answered.
 
 **When a model is unavailable.** If none of its placements is ready on a running node, the request

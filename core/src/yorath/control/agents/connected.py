@@ -19,10 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yorath.control.agents.model_choice import agent_model
 from yorath.control.cluster.service import NodeHardware
+from yorath.control.deployments import service as deployments
 from yorath.control.identity.api_keys import issue_api_key, revoke_api_key
 from yorath.control.journal import AuditEventType, Journal
 from yorath.control.journal.egress import protected
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     AgentRevision,
     ApiKey,
@@ -37,6 +39,7 @@ from yorath.control.model import (
     RuntimeType,
     ServiceAccount,
     User,
+    current_node_by_name,
 )
 from yorath.distribution.manifest import ConnectedAgentSpec, Manifest
 from yorath.enforcement.secrets import SecretStore
@@ -94,6 +97,7 @@ class ConnectedOut(BaseModel):
     # detail, checked_at; None until the first check (change telegram-check)
     telegram_check: dict[str, Any] | None = None
     node: str | None  # cluster node (change cluster-nodes); None means the main node
+    node_id: uuid.UUID | None = None
     # connected before and not removed: enabling it again needs no form (field-fixes-0-7)
     deployed: bool = False
     status: str | None  # Instance: starting | running | stopped | failed | lost
@@ -141,7 +145,7 @@ async def _find(session: AsyncSession, manifest: Manifest, name: str) -> Found:
 
 
 async def _target_node(session: AsyncSession, name: str) -> Node | None:
-    node = await session.scalar(select(Node).where(Node.name == name))
+    node = await current_node_by_name(session, name)
     if node is None:
         raise ConnectedError(
             404, "node_not_found", f"node {name} does not exist: see System → Nodes"
@@ -184,7 +188,11 @@ async def _revoke_self_keys(
 
 
 async def _service_account(session: AsyncSession, agent: Agent, owner: User) -> None:
-    if await session.scalar(select(ServiceAccount).where(ServiceAccount.agent_id == agent.id)):
+    if await session.scalar(
+        select(ServiceAccount).where(
+            ServiceAccount.agent_id == agent.id, ServiceAccount.deployment_id.is_(None)
+        )
+    ):
         return
     session.add(
         ServiceAccount(display_name=f"{agent.name}-svc", owner_user_id=owner.id, agent_id=agent.id)
@@ -269,16 +277,30 @@ async def connect(
             409, "agent_removing", "the agent is still being removed on the node; retry in a minute"
         )
     fresh = deployment is None or bool(deployment.settings.get("removed"))
+    model_slot = deployments.card_of(revision).model_slot or "model"
     if deployment is None:
-        deployment = Deployment(agent_revision_id=revision.id, cluster_id=cluster.id)
-        session.add(deployment)
+        # its Deployment in default: the model slot bound to the model chosen for it
+        try:
+            deployment = await deployments.create(
+                session, DEFAULT_NAMESPACE_ID, owner.id, name, {model_slot: [model]},
+                customized=False,
+            )  # fmt: skip
+        except deployments.DeploymentError as exc:
+            raise ConnectedError(exc.status, exc.code, str(exc)) from exc
     # reconnecting keeps the previous version, bot and internet access unless given;
     # after removal the agent connects from a clean slate
     if fresh:
         deployment.runtime_version, deployment.channel_hash = None, None
         deployment.settings, deployment.network_enabled = {}, True
     deployment.agent_revision_id = revision.id
-    deployment.enabled = True
+    try:
+        if not (await deployments.binding_names(session, deployment)).get(model_slot):
+            await deployments.set_bindings(
+                session, deployment, owner.id, {model_slot: [model]}, customized=False
+            )
+        await deployments.activate(session, deployment, owner.id)
+    except deployments.DeploymentError as exc:
+        raise ConnectedError(409, exc.code, str(exc)) from exc
     deployment.desired_instances = 1
     if data.version is not None:
         deployment.runtime_version = data.version
@@ -292,7 +314,10 @@ async def connect(
     await _service_account(session, agent, owner)
     await session.commit()
     await _revoke_self_keys(session, journal, owner.id, agent)
-    _, token = await issue_api_key(session, journal, owner, f"agent:{name}", agent, SELF_SCOPE)
+    _, token = await issue_api_key(
+        session, journal, owner, f"agent:{name}", agent, SELF_SCOPE,
+        namespace_id=deployment.namespace_id,
+    )  # fmt: skip
     await store.put(secret_name(name, "model_key"), token)
     if await store.get(secret_name(name, "entry_token")) is None:
         await store.put(secret_name(name, "entry_token"), secrets.token_urlsafe(32))
@@ -319,7 +344,7 @@ async def disconnect(
     agent = found.agent
     agent.enabled = False
     if found.deployment is not None:
-        found.deployment.enabled = False
+        await deployments.disable(session, found.deployment, owner.id)
         if purge:
             found.deployment.desired_instances = 0
             found.deployment.channel_hash = None
@@ -340,7 +365,7 @@ async def disconnect(
 
 async def _connected(session: AsyncSession, manifest: Manifest, name: str) -> Found:
     found = await _find(session, manifest, name)
-    if found.deployment is None or not found.deployment.enabled:
+    if found.deployment is None or not found.deployment.live:
         raise ConnectedError(409, "not_connected", f"agent {name} is not connected")
     return found
 
@@ -411,7 +436,7 @@ async def restart(
     (field-fixes-0-7); until the node reports it running the agent is "restarting"."""
     found = await _find(session, manifest, name)
     deployment = found.deployment
-    if deployment is None or not (deployment.enabled and found.agent.enabled):
+    if deployment is None or not (deployment.live and found.agent.enabled):
         raise ConnectedError(409, "agent_disabled", f"agent {name} is disabled: enable it instead")
     deployment.settings = {
         **deployment.settings, "restart_nonce": secrets.token_hex(4), "restarting": True,
@@ -465,7 +490,7 @@ async def catalog(session: AsyncSession, manifest: Manifest) -> list[ConnectedOu
             if instance and instance.runtime_installation_id
             else None
         )
-        live = deployment is not None and deployment.enabled
+        live = deployment is not None and deployment.live
         node = (
             await session.get(Node, deployment.node_id)
             if deployment and deployment.node_id
@@ -485,6 +510,7 @@ async def catalog(session: AsyncSession, manifest: Manifest) -> list[ConnectedOu
                 untested=bool(deployment and deployment.runtime_version),
                 network_enabled=deployment.network_enabled if deployment else True,
                 node=node.name if node else None,
+                node_id=deployment.node_id if deployment else None,
                 deployed=bool(
                     deployment
                     and not deployment.settings.get("removed")
@@ -544,7 +570,7 @@ async def desired_state(
         if deployment.settings.get("purge"):
             agents.append(item | {"state": "purge"})
             continue
-        if not (deployment.enabled and agent.enabled):
+        if not (deployment.live and agent.enabled):
             agents.append(item | {"state": "stopped"})
             continue
         key = await store.get(secret_name(name, "model_key"))
@@ -670,6 +696,8 @@ class NodeReport(BaseModel):
     instances: list[InstanceReport] = []
     hardware: NodeHardware | None = None  # the node's cards (change model-placements)
     host: HostReport | None = None  # agents outside Yorath on the node (outside-agents-cluster)
+    # Namespace gateway containers of the node (decision 51): state and public root certificate
+    namespace_gateways: list[dict[str, Any]] = Field(default=[], max_length=1000)
 
 
 async def _installation(

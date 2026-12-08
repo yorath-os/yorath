@@ -140,6 +140,7 @@
   --chrome-accent: #16875E;     /* brand green: white text on it is 4.5:1 */
   --chrome-ok: #5BD0E5;         /* "running" is teal, not the brand green, and always has a label */
   --chrome-alert: #E5604F;
+  --badge-alert: #C0392B;  /* a counter that asks for a decision; white text on it is 5.4:1 */
 
   /* ── Colors: windows (light layer) ─────────────────────── */
   --win-bg: #141B26;

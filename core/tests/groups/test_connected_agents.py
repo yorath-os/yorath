@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 
 from tests.fixtures.corpus import AGENTS_DIR
-from tests.fixtures.world import ask, event, seed_chat
+from tests.fixtures.world import ask, bind_models, event, seed_chat
 from yorath.control.journal import AuditEvent, AuditEventType
 from yorath.control.model import (
     Agent,
@@ -441,9 +441,9 @@ async def test_hermes_gets_the_model_chosen_in_its_settings(world, session, back
     await external(session, world)
     await world.owner.post("/agents/connected/hermes", json={})
     before = (await desired(world))["agents"][0]
-    r = await world.owner.put("/agents/hermes/model", json={"model": "openrouter/default"})
-    assert r.status_code == 200, r.text
-    assert r.json()["model"] == "openrouter/default"
+    # the model is the binding of the model slot of its Deployment in default
+    changed = await bind_models(world.owner, "hermes", ["openrouter/default"])
+    assert changed["bindings"]["model"] == ["openrouter/default"] and changed["status"] == "active"
     [item] = (await desired(world))["agents"]
     assert item["config"]["managed"]["model"]["default"] == "openrouter/default"
     assert item["config"]["managed"]["model"]["context_length"] == 131072
@@ -455,10 +455,10 @@ async def test_hermes_gets_the_model_chosen_in_its_settings(world, session, back
     r = await bot.post("/v1/chat/completions", json=model_call("openrouter/default"))
     assert r.status_code == 200, r.text
     assert len(backends.openrouter) == 1
-    changed = await session.scalar(
-        select(AuditEvent).where(AuditEvent.event_type == AuditEventType.AGENT_MODEL_CHANGED)
+    updated = await session.scalar(
+        select(AuditEvent).where(AuditEvent.event_type == AuditEventType.DEPLOYMENT_UPDATED)
     )
-    assert changed.details == {"agent": "hermes", "before": None, "after": "openrouter/default"}
+    assert updated.details["bindings"] == {"model": ["openrouter/default"]}
     await bot.aclose()
 
 
@@ -467,31 +467,43 @@ async def test_a_model_with_a_small_window_is_refused_for_openclaw(world, sessio
         session, "local/gemma4:e2b", ModelProvider.OLLAMA, "gemma4:e2b", list(DataClass),
         context_length=4096,
     )  # fmt: skip
-    r = await world.owner.put("/agents/openclaw/model", json={"model": "local/gemma4:e2b"})
+    assert (await world.owner.post("/agents/connected/openclaw", json={})).status_code == 200
+    deployment = next(
+        a["deployment"] for a in (await world.owner.get("/agents")).json() if a["name"] == "openclaw"
+    )  # fmt: skip
+    r = await world.owner.put(
+        f"/deployments/{deployment['id']}/bindings",
+        json={"bindings": {"model": ["local/gemma4:e2b"]}},
+    )
     assert r.status_code == 409 and r.json()["detail"]["code"] == "context_too_small"
     assert "65,536" in r.json()["detail"]["message"] and "4,096" in r.json()["detail"]["message"]
     agents = {a["name"]: a for a in (await world.owner.get("/agents")).json()}
-    assert agents["openclaw"]["model"] is None
+    assert agents["openclaw"]["deployment"]["bindings"]["model"] == ["local/default"]
 
 
-async def test_an_own_or_builtin_agent_answers_with_its_chosen_model(world, session, backends):
+async def test_a_builtin_agent_answers_with_the_model_of_its_binding(world, session, backends):
     await external(session, world)
-    r = await world.owner.put(
-        "/agents/document-assistant/model", json={"model": "openrouter/default"}
+    bound = await bind_models(
+        world.owner, "research-agent", ["openrouter/default", "local/default"]
     )
-    assert r.status_code == 200 and r.json()["model"] == "openrouter/default"
-    models = (await world.owner.get("/chat/models", params={"agent": "document-assistant"})).json()
+    assert bound["status"] == "active"
+    models = (await world.owner.get("/chat/models", params={"agent": "research-agent"})).json()
     assert [m["name"] for m in models if m["default"]] == ["openrouter/default"]
-    conv = (await world.owner.post("/chat/conversations", json={})).json()
+    conv = (await world.owner.post("/chat/conversations", json={"agent": "research-agent"})).json()
     events = await ask(world.owner, conv["id"], "How many vacation days?")
     assert events[-1][1]["status"] == "succeeded"
     assert len(backends.openrouter) >= 1
-    # back to the default
-    r = await world.owner.put("/agents/document-assistant/model", json={"model": None})
-    assert r.status_code == 200 and r.json()["model"] is None
+    # Document Assistant reads confidential data: OpenRouter cannot be its default model
+    degraded = await bind_models(world.owner, "document-assistant", ["openrouter/default"])
+    assert degraded["status"] == "degraded"
+    assert [(p["slot"], p["code"]) for p in degraded["problems"]] == [
+        ("model", "model_class_too_low")
+    ]
     for bad in ("nope", "local/embeddings"):
-        r = await world.owner.put("/agents/document-assistant/model", json={"model": bad})
-        assert r.status_code == 422 and r.json()["detail"]["code"] == "unknown_model"
+        r = await world.owner.put(
+            f"/deployments/{bound['id']}/bindings", json={"bindings": {"model": [bad]}}
+        )
+        assert r.status_code == 422 and r.json()["detail"]["code"] == "unknown_resource"
 
 
 async def test_disable_and_enable_keep_every_attribute_of_the_agent(world, session, backends):
@@ -502,7 +514,7 @@ async def test_disable_and_enable_keep_every_attribute_of_the_agent(world, sessi
     body = {"telegram_token": BOT, "telegram_users": ["123"], "version": "v0.20.0"}
     assert (await world.owner.post("/agents/connected/hermes", json=body)).status_code == 200
     await world.owner.put("/agents/connected/hermes/network", json={"enabled": False})
-    await world.owner.put("/agents/hermes/model", json={"model": "openrouter/default"})
+    await bind_models(world.owner, "hermes", ["openrouter/default"])
     before = next(a for a in (await desired(world))["agents"] if a["agent"] == "hermes")
     card = next(
         a for a in (await world.owner.get("/agents/connected")).json() if a["name"] == "hermes"
@@ -534,16 +546,18 @@ async def test_disable_and_enable_keep_every_attribute_of_the_agent(world, sessi
     assert (await desired(world))["deny"] == ["172.31.0.11"]  # internet still off
 
 
-async def test_an_own_agent_keeps_its_model_and_key_across_disable(world, session, backends):
+async def test_an_own_agent_keeps_its_model_across_disable(world, session, backends):
     await external(session, world)
-    await world.owner.put("/agents/document-assistant/model", json={"model": "openrouter/default"})
-    await world.owner.patch("/agents/document-assistant", json={"enabled": False})
-    await world.owner.patch("/agents/document-assistant", json={"enabled": True})
+    await bind_models(world.owner, "research-agent", ["openrouter/default"])
+    await world.owner.patch("/agents/research-agent", json={"enabled": False})
+    await world.owner.patch("/agents/research-agent", json={"enabled": True})
     agents = {a["name"]: a for a in (await world.owner.get("/agents")).json()}
-    assert agents["document-assistant"]["model"] == "openrouter/default"
-    assert agents["document-assistant"]["revision"]["card"][
-        "tools"
-    ]  # tools are the file's, untouched
+    deployment = agents["research-agent"]["deployment"]
+    assert (deployment["status"], deployment["bindings"]["model"]) == (
+        "active", ["openrouter/default"]
+    )  # fmt: skip
+    # the slots are the file's, untouched
+    assert set(agents["research-agent"]["revision"]["card"]["requires"]) == {"model", "web"}
 
 
 async def test_restart_recreates_the_agent_with_its_key_and_says_so(world, session, backends):
@@ -583,7 +597,7 @@ async def test_an_agent_with_its_own_model_enables_when_the_default_is_small(wor
     had put local/default on a 4,096-token CPU model. The window to check is the agent's model."""
     await external(session, world)
     await world.owner.post("/agents/connected/hermes", json={})
-    await world.owner.put("/agents/hermes/model", json={"model": "openrouter/default"})
+    await bind_models(world.owner, "hermes", ["openrouter/default"])
     await world.owner.patch("/agents/hermes", json={"enabled": False})
     await session.execute(
         update(ModelResource)

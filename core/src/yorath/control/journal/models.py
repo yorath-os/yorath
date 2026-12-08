@@ -48,9 +48,11 @@ class TraceSpan(UUIDPk, Base):
     __table_args__ = (
         Index("ix_trace_spans_execution_started", "execution_id", "started_at"),
         Index("ix_trace_spans_started_at", "started_at"),
+        Index("ix_trace_spans_namespace_started", "namespace_id", "started_at"),
     )
 
     trace_id: Mapped[uuid.UUID]
+    namespace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("namespaces.id"))
     span_id: Mapped[str] = mapped_column(String(16))
     parent_span_id: Mapped[str | None] = mapped_column(String(16))
     name: Mapped[str] = mapped_column(String(200))
@@ -89,6 +91,10 @@ class EgressFlow(UUIDPk, Base):
     bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     first_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # a row of a Namespace gateway (decision 51): allowed reads of one resource at one address.
+    # Its ``source_ip`` is ``ns:<namespace>`` and its ``source`` the Namespace name
+    namespace_id: Mapped[uuid.UUID | None] = mapped_column()
+    resource: Mapped[str | None] = mapped_column(String(63))
 
 
 class AuditEvent(UUIDPk, Base):
@@ -103,6 +109,7 @@ class AuditEvent(UUIDPk, Base):
         Index("ix_audit_events_occurred_at", "occurred_at"),
         Index("ix_audit_events_execution_id", "execution_id"),
         Index("ix_audit_events_decision", "decision"),
+        Index("ix_audit_events_namespace_occurred", "namespace_id", "occurred_at"),
     )
 
     occurred_at: Mapped[datetime] = mapped_column(
@@ -112,6 +119,8 @@ class AuditEvent(UUIDPk, Base):
         enum_column(AuditEventType, "audit_event_type")
     )
     execution_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("executions.id"))
+    # the Namespace of the Execution; installation events without one belong to ``default``
+    namespace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("namespaces.id"))
     span_id: Mapped[str | None] = mapped_column(String(16))
     actor_principal_id: Mapped[uuid.UUID | None]
     effective_principal_id: Mapped[uuid.UUID | None]

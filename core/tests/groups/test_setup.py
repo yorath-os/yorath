@@ -136,6 +136,69 @@ async def test_openrouter_requires_consent_and_encrypts_key(make_app, session):
     await api.aclose()
 
 
+async def test_provider_key_status_and_replacement(make_app, backends):
+    app = make_app(
+        secret_key=Fernet.generate_key().decode(),
+        openrouter_url="http://openrouter/api/v1",
+        tavily_url="http://tavily",
+    )
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as owner:
+        assert (await owner.post("/auth/setup", json=OWNER)).status_code == 201
+        assert (await owner.get("/setup/provider-keys")).json() == {
+            "openrouter": False,
+            "openrouter_model": None,
+            "tavily": False,
+        }
+        initial = {"api_key": "sk-or-valid-key", "consent": True}
+        assert (await owner.put("/setup/openrouter", json=initial)).status_code == 200
+        assert (await owner.post("/setup/complete")).status_code == 200
+
+        invalid = await owner.put("/setup/openrouter", json={**initial, "api_key": "sk-or-invalid"})
+        assert invalid.status_code == 422 and invalid.json()["detail"] == "invalid_api_key"
+        malformed = await owner.put("/setup/openrouter", json={**initial, "api_key": "secret!"})
+        assert malformed.status_code == 422 and malformed.json() == {"detail": "invalid_key_input"}
+        assert "secret!" not in malformed.text
+        assert await app.state.secrets.get("openrouter_api_key") == "sk-or-valid-key"
+
+        backends.openrouter_keys.add("sk-or-replacement")
+        replacement = {"api_key": "sk-or-replacement", "consent": True}
+        reply = await owner.put("/setup/openrouter", json=replacement)
+        assert reply.status_code == 200
+        assert reply.json()["warnings"] == ["pricing_unavailable", "window_unavailable"]
+        assert await app.state.secrets.get("openrouter_api_key") == "sk-or-replacement"
+
+        backends.tavily_status = 429
+        reply = await owner.put("/setup/tavily", json={"api_key": "tvly-new-key", "consent": True})
+        assert reply.status_code == 200 and "429" in reply.json()["warning"]
+        assert await app.state.secrets.get("tavily_api_key") == "tvly-new-key"
+        assert (await owner.get("/setup/provider-keys")).json() == {
+            "openrouter": True,
+            "openrouter_model": "openai/gpt-5.6-luna",
+            "tavily": True,
+        }
+
+        member = {"login": "member", "password": "member-pass-123", "display_name": "Member"}
+        assert (await owner.post("/users", json={**member, "role": "member"})).status_code == 201
+        async with AsyncClient(transport=transport, base_url="http://test") as api:
+            login = await api.post(
+                "/auth/login",
+                json={
+                    "login": member["login"],
+                    "password": member["password"],
+                },
+            )
+            assert login.status_code == 200
+            assert (await api.get("/setup/provider-keys")).status_code == 403
+            for provider in ("openrouter", "tavily"):
+                reply = await api.put(f"/setup/{provider}", json=initial)
+                assert reply.status_code == 403 and reply.json() == {"detail": "forbidden"}
+            reply = await api.put("/setup/openrouter/model", json={"model_id": "openai/gpt-5.5"})
+            assert reply.status_code == 403 and reply.json() == {"detail": "forbidden"}
+        assert await app.state.secrets.get("openrouter_api_key") == "sk-or-replacement"
+        assert await app.state.secrets.get("tavily_api_key") == "tvly-new-key"
+
+
 async def test_openrouter_without_secret_key_is_refused(make_app):
     api = await owner_client(make_app, openrouter_url="http://openrouter/api/v1")
     r = await api.put("/setup/openrouter", json={"api_key": "sk-or-valid-key", "consent": True})
@@ -250,6 +313,102 @@ async def test_openrouter_prices_from_catalog(make_app, session, backends):
     await api.aclose()
 
 
+async def test_owner_can_change_openrouter_model_for_an_existing_api_key(
+    make_app, backends, session
+):
+    backends.openrouter_models = [
+        {
+            "id": "openai/gpt-5.6-luna",
+            "context_length": 8192,
+            "pricing": {"prompt": "0.000001", "completion": "0.000001"},
+        },
+        {
+            "id": "openai/gpt-5.5",
+            "context_length": 200000,
+            "pricing": {"prompt": "0.000005", "completion": "0.00003"},
+        },
+    ]
+    app = make_app(
+        secret_key=Fernet.generate_key().decode(), openrouter_url="http://openrouter/api/v1"
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as owner:
+        assert (await owner.post("/auth/setup", json=OWNER)).status_code == 201
+        await sync_agents_dir(session, AGENTS_DIR)
+        assert (
+            await owner.put(
+                "/setup/openrouter",
+                json={
+                    "api_key": "sk-or-valid-key",
+                    "consent": True,
+                },
+            )
+        ).status_code == 200
+        key = await owner.post(
+            "/api-keys",
+            json={
+                "name": "router",
+                "models": ["openrouter/default"],
+            },
+        )
+        assert key.status_code == 201
+        assert (
+            await owner.put(
+                "/setup/openrouter/model",
+                json={
+                    "model_id": "openai/missing",
+                },
+            )
+        ).status_code == 422
+        assert (await owner.get("/setup/provider-keys")).json()[
+            "openrouter_model"
+        ] == "openai/gpt-5.6-luna"
+        saved = await owner.put("/setup/openrouter/model", json={"model_id": "openai/gpt-5.5"})
+        assert saved.status_code == 200
+        assert saved.json() == {"model_id": "openai/gpt-5.5", "warnings": []}
+        assert (await owner.get("/setup/provider-keys")).json()[
+            "openrouter_model"
+        ] == "openai/gpt-5.5"
+        models = (await owner.get("/setup/status")).json()["resources"]
+        external = next(model for model in models if model["name"] == "openrouter/default")
+        assert external["context_length"] == 131072
+        assert float(external["input_price_per_mtok"]) == 5
+        assert float(external["output_price_per_mtok"]) == 30
+        assert await app.state.secrets.get("openrouter_api_key") == "sk-or-valid-key"
+        backends.openrouter_keys.add("sk-or-replacement")
+        assert (
+            await owner.put(
+                "/setup/openrouter",
+                json={
+                    "api_key": "sk-or-replacement",
+                    "consent": True,
+                },
+            )
+        ).json()["model"]["model_id"] == "openai/gpt-5.5"
+        headers = {"Authorization": f"Bearer {key.json()['key']}"}
+        payload = {"messages": [{"role": "user", "content": "Hello"}]}
+        denied = await owner.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                **payload,
+                "model": "local/default",
+            },
+        )
+        assert denied.status_code == 403 and denied.json()["error"]["code"] == "model_not_allowed"
+        assert backends.openrouter == []
+        response = await owner.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                **payload,
+                "model": "openrouter/default",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["model"] == "openrouter/default"
+        assert [call["body"]["model"] for call in backends.openrouter] == ["openai/gpt-5.5"]
+
+
 @pytest.mark.parametrize(
     ("catalog", "window"), [(1_050_000, 131072), (65536, 65536), (None, 32768)]
 )
@@ -292,12 +451,25 @@ async def test_external_model_with_the_old_window_gets_it_from_the_catalog(
     assert row.context_length == 131072
 
 
-async def test_openrouter_catalog_without_model_warns(make_app):
+@pytest.mark.parametrize("unusable_price", [None, "NaN", "Infinity", "2", "-0.1"])
+async def test_openrouter_catalog_with_unusable_metadata_warns(make_app, backends, unusable_price):
+    if unusable_price is not None:
+        backends.openrouter_models = [
+            {
+                "id": "openai/gpt-5.6-luna",
+                "pricing": {"prompt": unusable_price, "completion": "0.00001"},
+            }
+        ]
     key = Fernet.generate_key().decode()
     api = await owner_client(make_app, secret_key=key, openrouter_url="http://openrouter/api/v1")
     r = await api.put("/setup/openrouter", json={"api_key": "sk-or-valid-key", "consent": True})
     assert r.status_code == 200
     assert r.json()["warnings"] == ["pricing_unavailable", "window_unavailable"]
+    assert (await api.get("/setup/provider-keys")).json() == {
+        "openrouter": True,
+        "openrouter_model": "openai/gpt-5.6-luna",
+        "tavily": False,
+    }
     await api.aclose()
 
 

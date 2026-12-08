@@ -113,7 +113,9 @@ async def answer(
     try:
         owner = await session.get(Agent, conversation.agent_id)
         name = owner.name if owner else AGENT_NAME
-        agent, rev, card, system = await load_agent(session, name, deps.agents_dir)
+        agent, rev, card, system, deployment = await load_agent(
+            session, name, deps.agents_dir, conversation.namespace_id
+        )
     except GatewayError as exc:
         raise ChatError(exc.code, str(exc)) from exc
     history = list(
@@ -126,17 +128,21 @@ async def answer(
         ).all()
     )
     session.add(Message(conversation_id=conversation.id, role=MessageRole.USER, content=question))
-    ctx = await open_context(
-        session,
-        deps.journal,
-        agent=agent,
-        revision=rev,
-        card=card,
-        body=system,
-        actor=user,
-        effective_principal=user,
-        trigger=ExecutionTrigger.USER_MESSAGE,
-    )
+    try:
+        ctx = await open_context(
+            session,
+            deps.journal,
+            agent=agent,
+            revision=rev,
+            card=card,
+            body=system,
+            deployment=deployment,
+            actor=user,
+            effective_principal=user,
+            trigger=ExecutionTrigger.USER_MESSAGE,
+        )
+    except GatewayError as exc:  # not a member of the Namespace (any more)
+        raise ChatError(exc.code, str(exc)) from exc
     deps.contexts.add(ctx)
     if on_open is not None:
         on_open(ctx)
@@ -154,7 +160,7 @@ async def answer(
     for data_class in seen.all():
         ctx.raise_class(data_class)
     journal = deps.journal
-    window = await context_window(session, model or ctx.card.model, deps.num_ctx)
+    window = await context_window(session, model or ctx.bindings.default_model or "", deps.num_ctx)
     loop_deps = LoopDeps(tools=deps.tools, models=deps.models, settings=deps.loop, num_ctx=window)
 
     text, citations = "", []
@@ -188,6 +194,7 @@ async def answer(
                 ctx.execution_id,
                 f"execution {agent.name}",
                 SpanKind.EXECUTION,
+                namespace_id=ctx.namespace_id,
                 attempt_id=ctx.attempt.id,
                 agent_id=agent.id,
                 attributes={

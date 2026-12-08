@@ -1,3 +1,4 @@
+import { CopyBlock } from './ui/CopyBlock'
 import { useEffect, useState } from 'react'
 import {
   connectedError,
@@ -231,16 +232,14 @@ export function OutsideAgents() {
                   </Button>
                 )}
               </p>
-              {key && <code className="a3-mono">{key}</code>}
+              {key && <CopyBlock label="Key" text={key} />}
               {error && <Notice tone="error">{error}</Notice>}
               <p>
                 2. Set it up on {open.node} with these lines, then restart it.
                 {open.url.startsWith('http://10.88.') &&
                   ' The address goes through the cluster tunnel: no certificate and no internet needed.'}
               </p>
-              <pre className="a3-code" aria-label={config.label}>
-                {config.text}
-              </pre>
+              <CopyBlock label={config.label} text={config.text} />
               <p>
                 Its model calls show in the Journal under the owner of the key. To cut it off, revoke the key
                 in API keys.

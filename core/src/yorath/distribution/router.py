@@ -29,6 +29,7 @@ async def version(request: Request) -> dict:
         "schema_matches_manifest": schema_head == manifest.distribution.schema_version,
         "images": manifest.images.model_dump(),
         "runtimes": manifest.runtimes.model_dump(),
+        "namespace_gateway": manifest.namespace_gateway.model_dump(),
         "models": {
             "embeddings": manifest.models.embeddings,
             "default_cpu": manifest.models.default_cpu,

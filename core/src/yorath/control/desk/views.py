@@ -256,7 +256,11 @@ async def desk_summary(session: AsyncSession, manifest: Manifest | None = None) 
             NodeOut(
                 name=n.name, cpu_count=n.cpu_count, ram_gb=n.ram_gb, gpu=n.gpu, vram_gb=n.vram_gb
             )
-            for n in (await session.scalars(select(Node).order_by(Node.name))).all()
+            for n in (
+                await session.scalars(
+                    select(Node).where(Node.status != "revoked").order_by(Node.name)
+                )
+            ).all()
         ],
         agent_errors=[
             AgentErrors(agent=a, total=sum(c.values()), by_status=dict(c))

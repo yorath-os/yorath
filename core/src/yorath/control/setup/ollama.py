@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yorath.control.model import DataClass, ModelProvider, ModelResource
+from yorath.control.namespaces.service import grant_model_to_default
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ async def register_model(
     is_default: bool = False,
     prices: tuple[Decimal, Decimal] | None = None,
     context_length: int | None = None,
+    commit: bool = True,
 ) -> ModelResource:
     """Idempotent by ``name``: updates model_id and classes if the row already exists."""
     row = await session.scalar(select(ModelResource).where(ModelResource.name == name))
@@ -92,6 +94,7 @@ async def register_model(
             name=name, provider=provider, model_id=model_id, allowed_data_classes=[]
         )
         session.add(row)
+        await grant_model_to_default(session, row)
     row.provider, row.model_id = provider, model_id
     row.allowed_data_classes = [c.value for c in classes]
     row.is_default, row.enabled = is_default, True
@@ -99,5 +102,17 @@ async def register_model(
         row.input_price_per_mtok, row.output_price_per_mtok = prices
     if context_length is not None:
         row.context_length = context_length
-    await session.commit()
+    if commit:
+        await session.commit()
+        await models_changed(session)
     return row
+
+
+async def models_changed(session: AsyncSession) -> None:
+    """A model appeared or changed its classes: the built-in Deployments bind it, every
+    Deployment is checked again."""
+    from yorath.control.deployments.builtin import fill_distribution
+    from yorath.control.deployments.service import recheck
+
+    await fill_distribution(session)
+    await recheck(session)

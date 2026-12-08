@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 
+from yorath.control.deployments.bindings import model_allows
 from yorath.control.identity.deps import Db
 from yorath.control.model import ModelResource
 from yorath.enforcement.gateway import openai_format as fmt
@@ -53,7 +54,7 @@ async def list_models(request: Request, db: Db):
                 "id": m.name,
                 "object": "model",
                 "owned_by": m.provider.value,
-                "allowed_for_execution": m.name in ctx.card.models,
+                "allowed_for_execution": model_allows(ctx.bindings.models, m.name),
             }
             for m in rows
         ],

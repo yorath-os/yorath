@@ -40,6 +40,16 @@ yorath agent add openclaw --node <node name>      # or Agents → "Connect agent
 It worked if `yorath node list` shows the node as `ready` and System → Nodes shows its card with a heartbeat.
 If it didn't: `yorath node status` on the node shows the tunnel; `yorath doctor` on both servers names the problem.
 
+## Resume an interrupted join
+
+- If the worker stopped before registering and the join token is still valid, run the original `--join` command again.
+- If the installer saved the registration and worker setup then failed, run `sh /opt/yorath/installer/install.sh --resume-join` on the worker. On the main node, approve it if it is pending and check that its heartbeat appears.
+- If a pending registration exists on the main node and the worker has no saved registration, revoke the pending record in System → Nodes, issue a fresh token, and run `--join` again.
+
+After Revoke, issue a fresh token on the main node and rerun `--join` on the same server. For an existing checkout, reuse `/opt/yorath` and run the join command printed by `yorath node token`. If the worker still has an older release, fetch and check out the same release as the updated main node before running the command. The installer keeps the worker's name and Docker volumes. System → Nodes shows the old revoked registration and a new one awaiting approval. Approve the new record and assign agents or model placements to it as needed.
+
+`yorath rollback` on the main node restores the pre-update database and its WireGuard peers. To recover a worker registered after that backup, update the main node again, issue a fresh join token, and approve the new registration. See [Update and rollback](../operate/update-and-rollback.md) for the data covered by the backup.
+
 ## How a cluster works
 
 **A node has no panel of its own, and you don't need one.** A worker node runs no database, core or

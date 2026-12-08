@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     node_token: str = ""  # node service node-agent (connected-agents); empty closes the node API
     cluster_dir: Path = Path("/cluster")  # WireGuard peers for yorath node sync (cluster-nodes)
     sandbox_gateway_url: str = "http://core:8000"  # through the egress proxy, only /gateway/v1
+    # the core as a Namespace gateway reaches it: the real address of the ``yorath`` resource
+    namespace_gateway_core_url: str = "http://core:8000"
     egress_log: str = "/data/egress/access.log"
     host_report_dir: Path = Path(
         "/host-report"

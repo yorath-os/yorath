@@ -1,9 +1,10 @@
-"""Tool registry: name → MCP server. Built-in servers are created by factories with ``ToolDeps``.
+"""Built-in MCP servers of the core: tool name → server, created by factories with ``ToolDeps``.
 
-Registration does not give the tool to agents: access is decided by the agent header and the PDP in
-the Gateway.
-An external server (stdio / Streamable HTTP) registers with an SDK transport through the same method
-(Later).
+They are the operations of the catalog provider ``yorath`` (decision 49): the catalog in the
+database says whether an operation may be called, this registry only how to reach it in process.
+External providers are MCP servers at a Streamable HTTP address, registered in the catalog by the
+owner. Neither gives a tool to an agent: access comes from the slots bound in the Deployment and
+the PDP in the Gateway.
 """
 
 import uuid
@@ -24,6 +25,10 @@ from yorath.runtime.rag.embeddings import EmbeddingClient
 from yorath.runtime.tools.types import ToolContext, ToolResult
 
 EXECUTION_META = "execution_id"  # MCP request ``meta`` key the tool uses to find its context
+SLOT_META = "slot"  # the bound slot of the call, checked by the Gateway (decision 48)
+# the Idempotency-Key of a write by an external workflow (decision 50): a server that writes may
+# keep it next to what it wrote; the Gateway itself never repeats a call with a known outcome
+IDEMPOTENCY_META = "yorath/idempotency-key"
 
 
 @dataclass
@@ -74,6 +79,11 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._servers)
 
+    @property
+    def servers(self) -> dict[str, MCPServer]:
+        """The built-in MCP servers by tool name: the operations of provider ``yorath``."""
+        return dict(self._servers)
+
 
 @dataclass
 class _Builtin:
@@ -86,11 +96,13 @@ class _Builtin:
 def _builtins() -> list[_Builtin]:
     from yorath.runtime.tools.ask_agent import build_ask_agent
     from yorath.runtime.tools.query_records import build_query_records
+    from yorath.runtime.tools.read_doc import build_read_doc
     from yorath.runtime.tools.search_docs import build_search_docs
     from yorath.runtime.tools.web_search import build_web_search
 
     return [
         _Builtin("search_docs", build_search_docs),
+        _Builtin("read_doc", build_read_doc),
         _Builtin("query_records", build_query_records),
         _Builtin("web_search", build_web_search, DataClass.INTERNAL),
         # a route's class ceiling comes from the agent-to-agent policy and the recipient's ceiling

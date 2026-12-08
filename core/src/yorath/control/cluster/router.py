@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -67,18 +68,25 @@ async def join(data: service.JoinIn, db: Db, journal: JournalDep):
         raise _raise(exc) from exc
 
 
-class Action(BaseModel):
-    action: str = Field(pattern="^(approve|revoke)$")
-
-
 @router.post("/nodes/{name}/{action}", response_model=service.NodeOut)
 async def node_action(name: str, action: str, owner: Owner, db: Db, journal: JournalDep,
                       request: Request):  # fmt: skip
+    return await _node_action(name, action, owner.id, db, journal, request)
+
+
+@router.post("/nodes/by-id/{node_id}/{action}", response_model=service.NodeOut)
+async def node_action_by_id(node_id: uuid.UUID, action: str, owner: Owner, db: Db,
+                            journal: JournalDep, request: Request):  # fmt: skip
+    return await _node_action(node_id, action, owner.id, db, journal, request)
+
+
+async def _node_action(target: str | uuid.UUID, action: str, actor: uuid.UUID, db: Db,
+                       journal: JournalDep, request: Request):  # fmt: skip
     fn = {"approve": service.approve, "revoke": service.revoke}.get(action)
     if fn is None:
         raise HTTPException(404, detail="unknown_action")
     try:
-        return await fn(db, journal, owner.id, name, peers_file(request))
+        return await fn(db, journal, actor, target, peers_file(request))
     except service.ClusterError as exc:
         raise _raise(exc) from exc
 
@@ -162,11 +170,13 @@ class ModelsOut(BaseModel):
 
 
 @router.get("/models", response_model=ModelsOut)
-async def models(_: Owner, db: Db, request: Request):
+async def models(_: Owner, db: Db, request: Request, include_revoked: bool = False):
     """The catalog with placements, plus what only the running core knows: how many calls wait
     for each model and how many run on each server."""
     catalog = await placements.catalog(db)
-    servers = await placements.servers(db, request.app.state.manifest)
+    servers = await placements.servers(
+        db, request.app.state.manifest, include_revoked=include_revoked
+    )
     slots = getattr(request.app.state, "model_slots", None)
     if slots is not None:
         waiting, flying = slots.waiting(), slots.in_flight()

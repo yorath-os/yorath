@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1.7
+# Namespace egress gateway (decision 51): mitmproxy with the Yorath addon, one container per
+# Namespace. Of the core it carries only the package yorath.enforcement.nsgateway, which imports
+# the standard library and mitmproxy. The version of mitmproxy is the one in distribution.yaml:
+# the build fails on any other.
+ARG PYTHON_IMAGE=python:3.13-slim
+FROM ${PYTHON_IMAGE}
+ARG YORATH_MITMPROXY_VERSION=12.3.1
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --disable-pip-version-check "mitmproxy==${YORATH_MITMPROXY_VERSION}" \
+ && mitmdump --version | head -1 | grep -q "Mitmproxy: ${YORATH_MITMPROXY_VERSION}$" \
+ || { echo "expected mitmproxy ${YORATH_MITMPROXY_VERSION}: $(mitmdump --version | head -1)"; exit 1; }
+COPY core/src/yorath/__init__.py /app/yorath/__init__.py
+COPY core/src/yorath/enforcement/__init__.py /app/yorath/enforcement/__init__.py
+COPY core/src/yorath/enforcement/nsgateway/ /app/yorath/enforcement/nsgateway/
+# the root certificate of the Namespace is created here on the first start and kept in a volume
+RUN useradd --system --uid 10051 --home-dir /ca gateway && mkdir -p /ca && chown gateway /ca
+USER gateway
+VOLUME /ca
+EXPOSE 3128
+ENTRYPOINT ["python", "-m", "yorath.enforcement.nsgateway"]

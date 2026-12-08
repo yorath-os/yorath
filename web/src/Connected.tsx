@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { CopyBlock } from './ApiKeys'
-import { caCommands, curlExample, useCaFingerprint, useOwnCa } from './endpoint'
+import { caDownload, caScp, curlExample, useCaFingerprint, useOwnCa } from './endpoint'
 import {
   checkAgentTelegram,
   connectAgent,
@@ -288,19 +288,29 @@ export function HowToUse({ info, onCheck }: { info: ConnectedAgent; onCheck?: ()
           )}
           {error && <Notice tone="error">{error}</Notice>}
           {ca && (
-            <CopyBlock
-              label="Get the certificate on your computer"
-              where={
-                `${PRODUCT} uses its own certificate: put it next to the call first.` +
-                (fingerprint ? ` Its SHA-256 fingerprint: ${fingerprint}` : '')
-              }
-              text={caCommands()}
-            />
+            <>
+              <p className="a3-text-xs">
+                {PRODUCT} uses its own certificate: put it next to the call first, one of two ways.
+              </p>
+              <CopyBlock
+                label="Copy the certificate over SSH"
+                where="1. From the server, over SSH:"
+                text={caScp()}
+              />
+              <CopyBlock
+                label="Download the certificate and check it"
+                where={
+                  '2. Without SSH: download it, then compare the fingerprint the command prints' +
+                  (fingerprint ? ` with ${fingerprint}` : ' with the one in API keys')
+                }
+                text={caDownload()}
+              />
+            </>
           )}
           <CopyBlock
             label={`Call ${info.name} over the API`}
             where={ca ? 'Then, in the same folder:' : undefined}
-            text={curlExample(key ?? '$YORATH_API_KEY', ca, info.name)}
+            text={curlExample(key ?? '$YORATH_API_KEY', ca, `agent/${info.name}`)}
           />
         </li>
         <li>

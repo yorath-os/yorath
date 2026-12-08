@@ -38,6 +38,8 @@ export interface NavSubItem {
 }
 
 export type IconName =
+  | 'chevron'
+  | 'copy'
   | 'desk'
   | 'agent'
   | 'log'

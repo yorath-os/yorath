@@ -14,7 +14,14 @@ from yorath.control.data.service import DataError
 from yorath.control.identity import service as identity
 from yorath.control.identity.schemas import UserCreate
 from yorath.control.journal import Journal
-from yorath.control.model import AssetKind, DataAsset, DataClass, Document, User
+from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
+    AssetKind,
+    DataAsset,
+    DataClass,
+    Document,
+    User,
+)
 
 FILES = Path(__file__).parent
 ASSET = AssetCreate(
@@ -67,11 +74,16 @@ async def enable(
     """Everything is checked before the first write: a refusal leaves nothing behind."""
     logins = [p.login for p in PERSONAS]
     taken = await session.scalar(select(User.login).where(User.login.in_(logins)).limit(1))
-    exists = await session.scalar(select(DataAsset.id).where(DataAsset.name == ASSET.name))
+    exists = await session.scalar(
+        select(DataAsset.id).where(
+            DataAsset.namespace_id == DEFAULT_NAMESPACE_ID, DataAsset.name == ASSET.name
+        )
+    )
     if taken or exists:
         raise DataError("already_enabled", "the HR demo set is already enabled")
 
-    asset = await data.create_asset(session, ASSET, owner)
+    # the demo set lives in ``default``, next to the built-in agents that name it
+    asset = await data.create_asset(session, ASSET, owner, DEFAULT_NAMESPACE_ID)
     rows = await data.upload_records(
         session, journal, asset,
         filename="hr-vacations.csv", data=(FILES / "hr-vacations.csv").read_bytes(), actor=owner,
@@ -104,6 +116,7 @@ async def enable(
                 },
             ),
             actor=owner,
+            namespace_id=DEFAULT_NAMESPACE_ID,
         )
         users.append(
             DemoUser(login=p.login, password=password, display_name=p.display_name, title=p.title)

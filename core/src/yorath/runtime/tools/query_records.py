@@ -14,12 +14,14 @@ from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
+from yorath.control.deployments.bindings import BoundSlot
 from yorath.control.journal import AuditEventType, Decision
 from yorath.control.model import AssetKind, DataAsset, DataClass, DataRecord, User
 from yorath.enforcement import entities as E
+from yorath.enforcement.namespaces import bound_assets
 from yorath.enforcement.pdp import AuthzRequest, EntityRef
 from yorath.runtime.rag.search import principal_entity
-from yorath.runtime.tools.registry import EXECUTION_META, ToolDeps
+from yorath.runtime.tools.registry import EXECUTION_META, SLOT_META, ToolDeps
 from yorath.runtime.tools.types import Citation, ToolContext, ToolResult
 
 MAX_CANDIDATES = 200
@@ -73,31 +75,32 @@ def render(rows: list[DataRecord], start: int) -> str:
 
 
 async def allowed_rows(
-    session: AsyncSession, deps: ToolDeps, ctx: ToolContext, name: str, department: str
+    session: AsyncSession,
+    deps: ToolDeps,
+    ctx: ToolContext,
+    slot: BoundSlot,
+    name: str,
+    department: str,
 ) -> tuple[list[DataRecord], dict[uuid.UUID, DataAsset], dict[uuid.UUID, int]]:
-    assets = (
-        await session.scalars(
-            select(DataAsset).where(
-                DataAsset.kind == AssetKind.RECORDS, DataAsset.enabled.is_(True)
-            )
-        )
-    ).all()
-    by_id = {a.id: a for a in assets}
+    reachable = await bound_assets(
+        session, deps.journal, ctx, slot.assets, AssetKind.RECORDS, "query"
+    )
+    by_id = {a.id: a for a in reachable}
     denied: dict[uuid.UUID, int] = {}
-    if not assets:
+    if not reachable:
         return [], by_id, denied
-    rows = await candidates(session, list(assets), name, department)
+    rows = await candidates(session, reachable, name, department)
     users = await user_ids(session)
     base: list[dict[str, Any]] = [
-        await principal_entity(session, ctx.effective_principal, ctx.agent.name),
-        E.agent_entity(ctx.agent, ctx.card),
-        *[E.data_asset_entity(a) for a in assets],
+        principal_entity(ctx),
+        E.agent_entity(ctx.agent, ctx.bindings),
+        E.slot_entity(slot),
+        *[E.data_asset_entity(a) for a in reachable],
     ]
     allowed = []
     for row in rows:
-        asset = by_id[row.asset_id]
         entity = E.record_entity(
-            asset.name,
+            row.asset_id,
             row.id,
             row.data_class,
             employee_id=users.get(row.key),
@@ -109,8 +112,10 @@ async def allowed_rows(
                 E.principal_ref(ctx.effective_principal),
                 "query_record",
                 EntityRef(type="Record", id=str(row.id)),
+                namespace_id=ctx.namespace_id,
                 agent=ctx.agent.name,
                 context_class=row.data_class.rank,
+                slot=E.slot_ref(slot),
             ),
             [*base, entity],
         )
@@ -131,11 +136,14 @@ def build_query_records(deps: ToolDeps) -> MCPServer:
         meta = ctx.request_context.meta or {}
         raw = meta.get(EXECUTION_META)
         exec_ctx = deps.contexts(uuid.UUID(str(raw))) if raw else None
-        if exec_ctx is None:
+        slot = exec_ctx.bindings.slot(str(meta.get(SLOT_META, ""))) if exec_ctx else None
+        if exec_ctx is None or slot is None:
             return ToolResult(content="Tool called outside an Execution.", is_error=True)
         start = int(str(meta.get("citation_offset", 0))) + 1
         async with deps.sessions() as session:
-            rows, assets, denied = await allowed_rows(session, deps, exec_ctx, name, department)
+            rows, assets, denied = await allowed_rows(
+                session, deps, exec_ctx, slot, name, department
+            )
         rows = rows[:MAX_ROWS]
         audit = exec_ctx.audit_fields()
         counts: dict[uuid.UUID, int] = {}

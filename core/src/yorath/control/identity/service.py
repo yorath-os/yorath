@@ -9,12 +9,13 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yorath.control.agents.loader import CONNECTED_RUNTIMES
+from yorath.control.agents.loader import CONNECTED_RUNTIMES, EXTERNAL_RUNTIMES
 from yorath.control.identity.passwords import hash_password
 from yorath.control.identity.providers import PROVIDERS
 from yorath.control.identity.schemas import UserCreate, UserUpdate
 from yorath.control.journal import AuditEventType, Journal
 from yorath.control.model import Agent, AgentMode, RuntimeType, ServiceAccount, User, UserSession
+from yorath.control.namespaces.service import add_default_member
 from yorath.db import utcnow
 
 log = logging.getLogger(__name__)
@@ -36,7 +37,10 @@ async def create_user(
     data: UserCreate,
     *,
     actor: User | None,
+    namespace_id: uuid.UUID,
 ) -> User:
+    """A new user other than the owner becomes a member (no roles) of ``namespace_id``: it may
+    use the agents there; roles are given on the Namespace page."""
     if await session.scalar(select(User).where(User.login == data.login)):
         raise IdentityError("login_taken", "this login is already taken")
     if data.manager_id and not await session.get(User, data.manager_id):
@@ -51,10 +55,13 @@ async def create_user(
         attributes=data.attributes,
     )
     session.add(user)
+    await session.flush()
+    await add_default_member(session, user, namespace_id)
     await session.commit()
     if journal:
         await journal.audit(
             AuditEventType.USER_CREATED,
+            namespace_id=namespace_id,
             actor_principal_id=actor.id if actor else user.id,
             details={"login": user.login, "role": user.role, "user_id": str(user.id)},
         )
@@ -174,7 +181,10 @@ async def ensure_service_accounts(session: AsyncSession) -> tuple[list[str], lis
         await session.scalars(
             select(Agent)
             .join(RuntimeType, RuntimeType.id == Agent.runtime_type_id)
-            .where(Agent.mode == AgentMode.AUTONOMOUS, RuntimeType.name.not_in(CONNECTED_RUNTIMES))
+            .where(
+                Agent.mode == AgentMode.AUTONOMOUS,
+                RuntimeType.name.not_in(CONNECTED_RUNTIMES | EXTERNAL_RUNTIMES),
+            )
         )
     ).all()
     first_owner = await session.scalar(
@@ -182,7 +192,9 @@ async def ensure_service_accounts(session: AsyncSession) -> tuple[list[str], lis
     )
     for agent in agents:
         existing = await session.scalar(
-            select(ServiceAccount).where(ServiceAccount.agent_id == agent.id)
+            select(ServiceAccount).where(
+                ServiceAccount.agent_id == agent.id, ServiceAccount.deployment_id.is_(None)
+            )
         )
         if existing:
             continue

@@ -3,7 +3,7 @@ import { expect, vi } from 'vitest'
 // The frontend test seam is fetch: requests go through the real api.ts,
 // with real paths and bodies. A request the test didn't answer fails the test.
 type Reply = unknown | ((body: unknown) => Response | { status: number; body: unknown })
-type Call = { key: string; body: unknown }
+type Call = { key: string; body: unknown; namespace: string | undefined }
 
 export function sseStream() {
   const encoder = new TextEncoder()
@@ -27,7 +27,8 @@ export function stubApi(routes: Record<string, Reply>) {
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const key = `${init?.method ?? 'GET'} ${url}`
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined
-    calls.push({ key, body })
+    const namespace = (init?.headers as Record<string, string> | undefined)?.['X-Yorath-Namespace']
+    calls.push({ key, body, namespace })
     if (!(key in routes)) {
       unanswered.push(key)
       return new Response(JSON.stringify({ detail: `unanswered: ${key}` }), { status: 599 })

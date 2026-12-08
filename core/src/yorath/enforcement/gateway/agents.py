@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from yorath.control.deployments.service import bindings_of
 from yorath.control.journal import AuditEventType, Decision, Journal, SpanKind
 from yorath.control.journal.events import agent_attributes
 from yorath.control.model import ExecutionStatus, ExecutionTrigger, Outcome, OutcomeKind
@@ -64,15 +65,18 @@ class AgentGateway:
     ) -> ToolResult:
         async with self._sessions() as session:
             try:
-                agent, rev, card, body = await load_agent(session, target, self._agents_dir)
+                agent, rev, card, body, deployment = await load_agent(
+                    session, target, self._agents_dir, ctx.namespace_id
+                )
             except GatewayError as exc:
                 return ToolResult(content=f"Agent {target} is unavailable: {exc}", is_error=True)
             entities: list[dict[str, Any]] = [
                 principal_entity(ctx),
-                E.agent_entity(ctx.agent, ctx.card),
+                E.agent_entity(ctx.agent, ctx.bindings),
             ]
             if agent.id != ctx.agent.id:
-                entities.append(E.agent_entity(agent, card))
+                target_bindings = await bindings_of(session, deployment, card)
+                entities.append(E.agent_entity(agent, target_bindings))
             decision = await enforce(
                 self._pdp,
                 self._journal,
@@ -80,6 +84,7 @@ class AgentGateway:
                     E.principal_ref(ctx.effective_principal),
                     "invoke_agent",
                     EntityRef(type="Agent", id=target),
+                    namespace_id=ctx.namespace_id,
                     agent=ctx.agent.name,
                     context_class=ctx.context_class.rank,
                 ),
@@ -88,18 +93,22 @@ class AgentGateway:
                 data_class=ctx.context_class,
                 **ctx.audit_fields(),
             )
-            child = await open_context(
-                session,
-                self._journal,
-                agent=agent,
-                revision=rev,
-                card=card,
-                body=body,
-                actor=ctx.actor,
-                effective_principal=ctx.effective_principal,
-                trigger=ExecutionTrigger.AGENT_CALL,
-                parent=ctx.execution,
-            )
+            try:
+                child = await open_context(
+                    session,
+                    self._journal,
+                    agent=agent,
+                    revision=rev,
+                    card=card,
+                    body=body,
+                    deployment=deployment,
+                    actor=ctx.actor,
+                    effective_principal=ctx.effective_principal,
+                    trigger=ExecutionTrigger.AGENT_CALL,
+                    parent=ctx.execution,
+                )
+            except GatewayError as exc:  # a degraded recipient: its Execution is a config error
+                return ToolResult(content=f"Agent {target} is unavailable: {exc}", is_error=True)
             child.raise_class(ctx.max_data_class_seen)  # the label follows the data
             if not decision.allowed:
                 reason = (
@@ -128,7 +137,7 @@ class AgentGateway:
     ) -> ToolResult:
         from yorath.runtime.agent_loop import Failure, Final, LoopDeps, run
 
-        window = await context_window(session, child.card.model, self._num_ctx)
+        window = await context_window(session, child.bindings.default_model or "", self._num_ctx)
         deps = LoopDeps(
             tools=self._tools, models=self._models, settings=self._settings, num_ctx=window
         )
@@ -140,6 +149,7 @@ class AgentGateway:
                 child.execution_id,
                 f"execution {child.agent.name}",
                 SpanKind.EXECUTION,
+                namespace_id=child.namespace_id,
                 attempt_id=child.attempt.id,
                 agent_id=child.agent.id,
                 attributes=agent_attributes(child.agent.name),

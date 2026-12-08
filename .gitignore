@@ -45,3 +45,6 @@ installer/yorath-root-ca.crt
 # yorath scan report (agents outside Yorath)
 installer/.host-report/
 installer/compose.models.yaml
+
+# OpenSpec skills generated for other agents
+.agents/

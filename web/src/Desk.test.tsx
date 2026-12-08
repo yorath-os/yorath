@@ -56,16 +56,27 @@ const BASE = {
   'GET /api/auth/me': OWNER,
   'GET /api/setup/status': { setup_completed: true },
   'GET /api/desk/summary': SUMMARY,
+  'GET /api/egress/status': { mode: 'off', open: false, state: 'off', token_set: false },
+  'GET /api/namespaces': [
+    { id: 'n0', name: 'default', enabled: true, roles: ['admin'], created_at: '2026-11-28T00:00:00Z' },
+  ],
 }
 const AGENTS = [
   {
     name: 'document-assistant',
     revision: {
       card: {
-        tools: [{ name: 'search_docs', targets: [] }],
-        data: ['team-docs'],
-        max_data_class: 'confidential',
+        requires: {
+          docs: { kind: 'data', operations: ['search'], max_class: 'confidential', optional: false },
+        },
+        triggers: ['chat'],
       },
+    },
+    deployment: {
+      requires: {
+        docs: { kind: 'data', operations: ['search'], max_class: 'confidential', optional: false },
+      },
+      bindings: { docs: ['team-docs'] },
     },
   },
 ]
@@ -85,6 +96,9 @@ describe('Desk', () => {
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Errors in the last hour' })).toHaveTextContent('2')
     expect(screen.getByText('$0.13')).toBeInTheDocument()
+    // the mark and icons stand alone as images too (a browser that copies them into data: URLs)
+    for (const svg of document.querySelectorAll('svg'))
+      expect(svg.getAttribute('xmlns')).toBe('http://www.w3.org/2000/svg')
     expect(screen.getByText('8 vCPU · 8 GB')).toBeInTheDocument()
     expect(screen.getByText('no permission for the source rows')).toBeInTheDocument()
     expect(screen.getByText(/research-agent: timed out/)).toBeInTheDocument()
@@ -175,7 +189,8 @@ describe('Task manager', () => {
     render(<App />)
     const aside = await screen.findByRole('complementary', { name: 'Selected task' })
     expect(await within(aside).findByText('Denied by policy: class above clearance')).toBeInTheDocument()
-    expect(within(aside).getByText('search_docs')).toBeInTheDocument()
+    expect(within(aside).getByText('docs → team-docs')).toBeInTheDocument()
+    expect(within(aside).getByText('up to confidential')).toBeInTheDocument()
     expect(within(aside).queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
     await userEvent.click(within(aside).getByRole('button', { name: 'Open in journal' }))
     expect(window.location.hash).toBe(`#journal/${TASK.id}`)
@@ -203,7 +218,7 @@ describe('Task manager', () => {
     })
     render(<App />)
     await screen.findByRole('button', { name: /All · 2/ })
-    await userEvent.click(await screen.findByRole('button', { name: /Agent/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /^Agent/ }))
     expect(api.calls.some((c) => c.key === 'GET /api/tasks?agent=document-assistant')).toBe(true)
   })
 

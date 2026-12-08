@@ -37,3 +37,10 @@ when { principal.role == "hr_admin" };
 
 @id("tools-for-everyone")
 permit(principal, action == Yorath::Action::"use_tool", resource);
+
+// The service account of a Deployment on an external runtime (decision 50) reads the documents of
+// the sources its admin bound to a slot: the binding is the grant; agents.cedar still narrows it to
+// the slot and its class ceiling.
+@id("service-account-bound-sources")
+permit(principal is Yorath::ServiceAccount, action == Yorath::Action::"read_doc", resource)
+when { context has slot && resource in context.slot.bound };

@@ -1,23 +1,28 @@
-"""The model an agent uses, chosen in its settings (change field-fixes-0-7).
+"""The model an agent uses: the first model bound to the ``model`` slot of its Deployment
+(decision 48; the choice itself came with change field-fixes-0-7).
 
-Every agent — built-in, own or connected — uses ``local/default`` unless its md file names another
-model; the owner can choose any chat model of the catalog in the agent's settings, the external ones
-connected with consent included. The choice is an operational setting next to the agent, like its
-switch: the md file and its Agent Revision stay as they are, and every Execution still records the
-model actually used. A connected agent gets the chosen name in its own configuration.
+``chosen`` lists the agents of ``default`` whose Deployment names another default model than
+``local/default`` (the pointer that follows a failover); a connected agent gets that name in its
+own configuration. ``set_agent_model`` changes the binding for ``yorath agent model``; the panel
+changes it through the Deployment bindings.
 """
 
-from typing import Any
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yorath.control.cluster.placements import card_allows
-from yorath.control.journal import AuditEventType, Journal
-from yorath.control.model import Agent, ModelResource, get_setting, set_setting
+from yorath.control.deployments import service as deployments
+from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
+    Agent,
+    AgentRevision,
+    Deployment,
+    ModelResource,
+)
 from yorath.distribution.manifest import Manifest
 
-SETTING = "agent_models"  # {agent name: model name}
+DEFAULT_MODEL = "local/default"
 
 
 class ModelChoiceError(Exception):
@@ -26,57 +31,94 @@ class ModelChoiceError(Exception):
         self.status, self.code = status, code
 
 
+async def default_model(session: AsyncSession, deployment: Deployment) -> str | None:
+    revision = await session.get(AgentRevision, deployment.agent_revision_id)
+    assert revision is not None
+    try:
+        card = deployments.card_of(revision)
+    except ValueError:
+        return None
+    return (await deployments.bindings_of(session, deployment, card)).default_model
+
+
 async def chosen(session: AsyncSession) -> dict[str, str]:
-    return dict(await get_setting(session, SETTING, {}) or {})
+    """{agent: model} for the Deployments of ``default`` bound to another model than
+    ``local/default`` first."""
+    rows = (
+        await session.execute(
+            select(Agent.name, Deployment)
+            .join(Deployment, Deployment.agent_id == Agent.id)
+            .where(Deployment.namespace_id == DEFAULT_NAMESPACE_ID)
+        )
+    ).all()
+    out: dict[str, str] = {}
+    for name, deployment in rows:
+        model = await default_model(session, deployment)
+        if model and model != DEFAULT_MODEL:
+            out[name] = model
+    return out
 
 
 async def agent_model(session: AsyncSession, name: str) -> str | None:
-    return (await chosen(session)).get(name)
+    """The default model of the agent's Deployment in ``default``; None without one."""
+    agent = await session.scalar(select(Agent).where(Agent.name == name))
+    deployment = (
+        await deployments.deployment_of(session, agent.id, DEFAULT_NAMESPACE_ID) if agent else None
+    )
+    return await default_model(session, deployment) if deployment else None
 
 
-def with_model(card: Any, model: str | None) -> Any:
-    """The card with the chosen model as its default and in its allowed list."""
-    if not model:
-        return card
-    models = card.models if card_allows(card.models, model) else [model, *card.models]
-    return card.model_copy(update={"model": model, "models": models})
+async def check_window(session: AsyncSession, manifest: Manifest, agent: str, model: str) -> None:
+    """A connected agent needs a context window of its minimum: a smaller model is refused."""
+    spec = manifest.connected_agents.get(agent)
+    if spec is None:
+        return
+    window = await session.scalar(
+        select(ModelResource.context_length).where(ModelResource.name == model)
+    )
+    if window is not None and window < spec.min_context:
+        raise ModelChoiceError(
+            409, "context_too_small",
+            f"{agent} needs a context window of {spec.min_context:,} tokens, "
+            f"the model has {window:,}",
+        )  # fmt: skip
 
 
 async def set_agent_model(
-    session: AsyncSession, journal: Journal, manifest: Manifest, owner_id: Any, name: str,
+    session: AsyncSession, manifest: Manifest, actor_id: uuid.UUID | None, name: str,
     model: str | None,
-) -> str | None:  # fmt: skip
+) -> str:  # fmt: skip
+    """Puts ``model`` (``local/default`` for None) first in the ``model`` slot binding of the
+    agent's Deployment in ``default``; the other bound models stay after it."""
     agent = await session.scalar(select(Agent).where(Agent.name == name))
-    if agent is None:
-        raise ModelChoiceError(404, "agent_not_found", f"agent {name} is not registered")
-    if model is not None:
-        row = await session.scalar(
-            select(ModelResource).where(
-                ModelResource.name == model,
-                ModelResource.enabled.is_(True),
-                ModelResource.name != "local/embeddings",
-            )
-        )
-        if row is None:
-            raise ModelChoiceError(422, "unknown_model", f"no chat model {model} in the catalog")
-        spec = manifest.connected_agents.get(name)
-        if spec is not None and row.context_length < spec.min_context:
-            raise ModelChoiceError(
-                409, "context_too_small",
-                f"{name} needs a context window of {spec.min_context:,} tokens, "
-                f"the model has {row.context_length:,}",
-            )  # fmt: skip
-    models = await chosen(session)
-    before = models.get(name)
-    if model is None:
-        models.pop(name, None)
-    else:
-        models[name] = model
-    await set_setting(session, SETTING, models)
-    await journal.audit(
-        AuditEventType.AGENT_MODEL_CHANGED,
-        actor_principal_id=owner_id,
-        agent_id=agent.id,
-        details={"agent": name, "before": before, "after": model},
+    deployment = (
+        await deployments.deployment_of(session, agent.id, DEFAULT_NAMESPACE_ID) if agent else None
     )
-    return model
+    if agent is None or deployment is None:
+        raise ModelChoiceError(404, "agent_not_found", f"agent {name} is not deployed in default")
+    wanted = model or DEFAULT_MODEL
+    row = await session.scalar(
+        select(ModelResource).where(
+            ModelResource.name == wanted,
+            ModelResource.enabled.is_(True),
+            ModelResource.name != "local/embeddings",
+        )
+    )
+    if row is None:
+        raise ModelChoiceError(422, "unknown_model", f"no chat model {wanted} in the catalog")
+    await check_window(session, manifest, name, wanted)
+    revision = await session.get(AgentRevision, deployment.agent_revision_id)
+    assert revision is not None
+    card = deployments.card_of(revision)
+    slot = card.model_slot
+    if slot is None:
+        raise ModelChoiceError(409, "no_model_slot", f"agent {name} declares no model slot")
+    names = (await deployments.binding_names(session, deployment)).get(slot, [])
+    try:
+        await deployments.set_bindings(
+            session, deployment, actor_id, {slot: [wanted, *[n for n in names if n != wanted]]}
+        )
+    except deployments.DeploymentError as exc:
+        raise ModelChoiceError(exc.status, exc.code, str(exc)) from exc
+    await session.commit()
+    return wanted

@@ -37,6 +37,7 @@ class Backends:
         self.unexpected: list[str] = []
         # Ollama scenario: with tools, call the first one; after its result, answer
         self.reply: list[str] = list(REPLY)
+        self.reply_by_model: dict[str, list[str]] = {}  # an answer of its own per model id
         self.tool_query: str | None = None  # None means the text of the last user message
         self.tool_call: tuple[str, dict[str, Any]] | None = None  # call this tool
         self.usage: tuple[int, int] = (321, 12)
@@ -125,8 +126,10 @@ class Backends:
             return httpx.Response(200, json={"done": True})
         if path.endswith("/chat/completions"):
             return self._openrouter_chat(request)
+        if path.endswith("/key"):
+            return self._openrouter_key(request)
         if path.endswith("/models"):
-            return self._openrouter_models(request)
+            return httpx.Response(200, json={"data": self.openrouter_models})
         if path == "/search":
             self.tavily.append(
                 {"auth": request.headers.get("authorization"), "body": json.loads(request.content)}
@@ -207,7 +210,8 @@ class Backends:
         elif last["role"] == "tool" and "match the query" in last["content"]:
             events = [{"message": {"content": NO_HITS_REPLY}, "done": False}]
         else:
-            events = [{"message": {"content": t}, "done": False} for t in self.reply]
+            reply = self.reply_by_model.get(body["model"], self.reply)
+            events = [{"message": {"content": t}, "done": False} for t in reply]
         tail = {"error": self.chat_stream_error} if self.chat_stream_error else done
         lines = [json.dumps(e) for e in [*events, tail]]
         return httpx.Response(200, content=("\n".join(lines) + "\n").encode())
@@ -232,7 +236,7 @@ class Backends:
         sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
         return httpx.Response(200, content=sse.encode())
 
-    def _openrouter_models(self, request: httpx.Request) -> httpx.Response:
+    def _openrouter_key(self, request: httpx.Request) -> httpx.Response:
         key = request.headers.get("authorization", "").removeprefix("Bearer ")
         if self.openrouter_denied:  # this is how OpenRouter answers a server from a closed region
             return httpx.Response(
@@ -240,4 +244,4 @@ class Backends:
             )
         if key not in self.openrouter_keys:
             return httpx.Response(401, json={"error": "bad key"})
-        return httpx.Response(200, json={"data": self.openrouter_models})
+        return httpx.Response(200, json={"data": {}})

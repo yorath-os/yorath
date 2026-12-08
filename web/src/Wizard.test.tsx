@@ -67,19 +67,33 @@ const agent = (name: string, extra: Record<string, unknown> = {}) => ({
     content_sha256: 'x',
     created_at: '2026-11-08T00:00:00Z',
     card: {
-      model: 'local/default',
-      models: ['local/default'],
-      tools: [
-        { name: 'search_docs', targets: [] },
-        { name: 'ask_agent', targets: ['research-agent'] },
-      ],
-      data: ['team-docs', 'hr-vacations'],
-      max_data_class: 'confidential',
+      requires: {
+        docs: { kind: 'data', operations: ['search', 'read'], max_class: 'confidential', optional: true },
+        model: { kind: 'model', operations: [], max_class: 'confidential', optional: false },
+        research: { kind: 'agent', operations: [], max_class: null, optional: true },
+      },
       triggers: ['chat'],
     },
   },
   executions: { total: 0, by_status: {}, last_at: null },
   cost_usd: '0',
+  deployment: {
+    id: `d-${name}`,
+    namespace: 'default',
+    agent: name,
+    status: 'active',
+    revision_policy: 'latest',
+    revision_no: 1,
+    latest_revision_no: 1,
+    requires: {
+      docs: { kind: 'data', operations: ['search', 'read'], max_class: 'confidential', optional: true },
+      model: { kind: 'model', operations: [], max_class: 'confidential', optional: false },
+      research: { kind: 'agent', operations: [], max_class: null, optional: true },
+    },
+    bindings: { docs: ['team-docs'], model: ['local/default'], research: ['research-agent'] },
+    problems: [],
+    customized: false,
+  },
   ...extra,
 })
 const toAgents = async () => {
@@ -206,8 +220,9 @@ describe('Setup wizard', () => {
     })
     render(<Wizard onDone={vi.fn()} onOpenData={vi.fn()} />)
     await toAgents()
-    expect(await screen.findAllByText('search_docs, ask_agent → research-agent')).toHaveLength(2)
-    expect(screen.getAllByText('team-docs, hr-vacations')).toHaveLength(2)
+    // what each built-in agent reaches: its slots bound in default
+    expect(await screen.findAllByText('team-docs')).toHaveLength(2)
+    expect(screen.getAllByText('research-agent')).toHaveLength(2)
     expect(screen.getByText(/Needs a GitHub App/)).toBeInTheDocument()
     expect(screen.queryByText('Enabled: faq-helper')).not.toBeInTheDocument()
     expect(screen.getByLabelText('Enabled: document-assistant')).toBeChecked()

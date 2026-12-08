@@ -8,6 +8,10 @@ Yorath ships with four configured agents of different types. They are enabled ri
 there or in the Agents section. They are examples: build your own agent from one with the "Create from
 this" button.
 
+Each one is a file with slots (what it needs) and a Deployment in the Namespace `default` that binds
+the slots to resources, from `agents/deployments.yaml`; the tables below show the bindings of a fresh
+installation. To run one in another Namespace, deploy it there — see [Deployments](deployments.md).
+
 Every check below is visible in the Journal: the agent's execution, tool calls, policy decisions,
 model and tokens.
 
@@ -27,9 +31,9 @@ Passwords are shown once, when the demo set is enabled.
 | | |
 |---|---|
 | Type | own loop, `delegated`, control `tool` |
-| Tools | `search_docs`, `query_records`, `ask_agent → research-agent` |
-| Data | `team-docs`, `hr-vacations`, ceiling `confidential` |
-| Models | `local/default`, `openrouter/default` |
+| Slots | `docs` (search, read) → `team-docs`; `records` (query) → `hr-vacations`; `research` → `research-agent`; ceiling `confidential` |
+| Tools it gets | `search_docs`, `read_doc`, `query_records`, `ask_agent` |
+| Models | `model` → `local/default`, `openrouter/default` |
 
 Check in Chat with the `document-assistant` agent:
 
@@ -46,9 +50,8 @@ Check in Chat with the `document-assistant` agent:
 | | |
 |---|---|
 | Type | own loop, `delegated`, control `tool` |
-| Tools | `web_search` (Tavily) |
-| Data | none, ceiling `internal` |
-| Models | `local/default`, `openrouter/default` |
+| Slots | `web` → `yorath.web_search` (Tavily); ceiling `internal` |
+| Models | `model` → `local/default`, `openrouter/default` |
 
 Needs a Tavily key (the "External services" step of the wizard). Check: "What is the latest version of
 Python?" — an answer with `[1]`, `[2]` links. Through `document-assistant` the agent is called only while
@@ -60,9 +63,8 @@ the conversation has no data above `internal`: after a question about an employe
 | | |
 |---|---|
 | Type | Codex CLI in a gVisor sandbox, `autonomous`, control `sandbox` |
-| Tools | `github` (a GitHub App token for one repository) |
-| Data | none, ceiling `internal` |
-| Models | `openrouter/default`, `local/default` |
+| Slots | `github` → `yorath.github` (a GitHub App token for one repository); ceiling `internal` |
+| Models | `model` → `openrouter/default`, `local/default` |
 
 It doesn't run without setup: it needs Linux with `runsc`, a GitHub App and the sandbox — step by step
 in [Developer Agent setup](developer-agent.md). Check: an issue with the agent's label in the connected

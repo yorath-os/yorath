@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react'
-import { fetchAgents, setAgentEnabled, type AgentInfo, type AgentTool } from './api'
+import { fetchAgents, setAgentEnabled, type AgentInfo } from './api'
+import { boundSlots, ceilingOf } from './slots'
 import { asDataClass } from './format'
 import { DataClassBadge } from './ui/Indicators'
 import { KeyValueList, Notice } from './ui/Lists'
 import { StateView } from './ui/StateView'
 import { Card } from './ui/Wizard'
-
-const fmtTool = (t: AgentTool) => (t.targets.length ? `${t.name} → ${t.targets.join(', ')}` : t.name)
 
 const MODES: Record<string, string> = {
   delegated: 'on behalf of the user',
@@ -64,8 +63,8 @@ export default function WizardAgents() {
       </p>
       {error && <Notice tone="error">{error}</Notice>}
       {(agents ?? []).map((a) => {
-        const card = a.revision?.card
-        const dataClass = asDataClass(card?.max_data_class)
+        const ceiling = ceilingOf(a.deployment?.requires ?? a.revision?.card.requires ?? {})
+        const dataClass = asDataClass(ceiling)
         return (
           <Card key={a.name} title={a.name}>
             {a.description && <p>{a.description}</p>}
@@ -73,13 +72,11 @@ export default function WizardAgents() {
               items={[
                 { key: 'Mode', value: MODES[a.mode] ?? a.mode },
                 { key: 'Control', value: LEVELS[a.control_level] ?? a.control_level },
-                { key: 'Tools', value: card?.tools.map(fmtTool).join(', ') || '—' },
-                { key: 'Sources', value: card?.data.join(', ') || '—' },
+                ...boundSlots(a).map((b) => ({ key: `Slot ${b.slot}`, value: b.value, hint: b.hint })),
                 {
                   key: 'Class ceiling',
-                  value: dataClass ? <DataClassBadge dataClass={dataClass} /> : (card?.max_data_class ?? '—'),
+                  value: dataClass ? <DataClassBadge dataClass={dataClass} /> : ceiling,
                 },
-                { key: 'Models', value: card?.models.join(', ') || '—' },
               ]}
             />
             {NEEDS[a.name] && <Notice tone="info">{NEEDS[a.name]}</Notice>}

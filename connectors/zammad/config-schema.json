@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "required": [
+    "url",
+    "group"
+  ],
+  "properties": {
+    "url": {
+      "type": "string",
+      "pattern": "^https?://",
+      "description": "Zammad address"
+    },
+    "group": {
+      "type": "string",
+      "minLength": 1,
+      "description": "the queue (Zammad group)"
+    }
+  },
+  "additionalProperties": false
+}

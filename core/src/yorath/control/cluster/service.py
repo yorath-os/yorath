@@ -7,6 +7,7 @@ is status ``revoked``: the node token is rejected and the peer is removed from `
 """
 
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import logging
@@ -25,13 +26,14 @@ from yorath.control.cluster.placements import ensure_servers, failover_default
 from yorath.control.journal import AuditEventType, Journal
 from yorath.control.model import (
     AgentRevision,
-    Cluster,
     ClusterJoinToken,
     Deployment,
     Instance,
     InstanceStatus,
     Node,
+    current_node_by_name,
     get_setting,
+    lock_cluster,
     set_setting,
 )
 
@@ -51,6 +53,14 @@ NODE_PREFIX = "yorath_node_"
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _wireguard_key(value: str) -> bytes | str:
+    """Compare keys by material, also accounting for legacy rows with invalid encoding."""
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        return value
 
 
 def now() -> datetime:
@@ -197,14 +207,27 @@ async def _claim(session: AsyncSession, token: str) -> ClusterJoinToken:
 
 async def _join(session: AsyncSession, journal: Journal | None, data: JoinIn) -> JoinOut:
     row = await _claim(session, data.token)
+    cluster = await lock_cluster(session)
     main = await get_setting(session, SETTINGS_KEY, None)
     if not main:
         raise ClusterError(
             409, "cluster_not_ready", "the main node has not set up the tunnel: yorath node token"
         )
-    if await session.scalar(select(Node).where(Node.name == data.name)):
+    if await current_node_by_name(session, data.name):
         raise ClusterError(
-            409, "node_exists", f"node {data.name} already exists: set YORATH_NODE_NAME"
+            409, "node_exists", f"node {data.name} already exists: check System → Nodes"
+        )
+    key = _wireguard_key(data.wg_public_key)
+    registered = await session.scalars(
+        select(Node.wg_public_key).where(Node.wg_public_key.is_not(None))
+    )
+    if key == _wireguard_key(main["public_key"]) or any(
+        key == _wireguard_key(previous_key)
+        for previous_key in registered
+        if previous_key is not None
+    ):
+        raise ClusterError(
+            409, "node_key_in_use", "the WireGuard key belongs to another registration"
         )
     alive = (await session.scalars(select(Node).where(Node.status != "revoked"))).all()
     used = sum(units(n) for n in alive) + max(1, data.gpu_count)
@@ -215,9 +238,14 @@ async def _join(session: AsyncSession, journal: Journal | None, data: JoinIn) ->
             f"of GPUs, the main node counts); with this node it would be {used}. "
             "More needs Enterprise",
         )  # fmt: skip
-    cluster = await session.scalar(select(Cluster).order_by(Cluster.created_at).limit(1))
     if cluster is None:
         raise ClusterError(409, "cluster_not_ready", "the installation cluster is not created")
+    previous = await session.scalar(
+        select(Node)
+        .where(Node.name == data.name, Node.status == "revoked", Node.role == "worker")
+        .order_by(Node.created_at.desc(), Node.id.desc())
+        .limit(1)
+    )
     node_token = NODE_PREFIX + secrets.token_urlsafe(32)
     node = Node(
         cluster_id=cluster.id, name=data.name, cpu_count=data.cpu_count, ram_gb=data.ram_gb,
@@ -226,17 +254,19 @@ async def _join(session: AsyncSession, journal: Journal | None, data: JoinIn) ->
         overlay_ip=await _next_ip(session), wg_public_key=data.wg_public_key,
         token_hash=_hash(node_token), has_model=data.has_model, updated_at=now(),
     )  # fmt: skip
+    if previous is not None:
+        node.allowed_data_classes = list(previous.allowed_data_classes)
     session.add(node)
     await session.flush()
     await ensure_servers(session, node)  # one model server per card (decision 44)
     row.node_id = node.id
-    await session.commit()
     if journal is not None:
-        await journal.audit(
-            AuditEventType.NODE_JOINED,
-            details={"node": node.name, "overlay_ip": node.overlay_ip, "cpu": node.cpu_count,
-                     "ram_gb": node.ram_gb, "gpu_count": node.gpu_count},
+        journal.stage_audit(
+            session, AuditEventType.NODE_JOINED, actor_principal_id=row.created_by,
+            details={"node": node.name, "node_id": str(node.id), "overlay_ip": node.overlay_ip,
+                     "cpu": node.cpu_count, "ram_gb": node.ram_gb, "gpu_count": node.gpu_count},
         )  # fmt: skip
+    await session.commit()
     assert node.overlay_ip is not None
     return JoinOut(
         node_id=node.id, overlay_ip=node.overlay_ip, main_public_key=main["public_key"],
@@ -244,46 +274,56 @@ async def _join(session: AsyncSession, journal: Journal | None, data: JoinIn) ->
     )  # fmt: skip
 
 
-async def _named(session: AsyncSession, name: str) -> Node:
-    node = await session.scalar(select(Node).where(Node.name == name))
+async def _worker(session: AsyncSession, target: str | uuid.UUID) -> Node:
+    await lock_cluster(session)
+    node = (
+        await session.get(Node, target, populate_existing=True)
+        if isinstance(target, uuid.UUID)
+        else await current_node_by_name(session, target)
+    )
     if node is None or node.role != "worker":
-        raise ClusterError(404, "node_not_found", f"worker node {name} does not exist")
+        raise ClusterError(404, "node_not_found", f"worker node {target} does not exist")
     return node
 
 
 async def approve(
-    session: AsyncSession, journal: Journal | None, actor: uuid.UUID | None, name: str,
+    session: AsyncSession, journal: Journal | None, actor: uuid.UUID | None,
+    target: str | uuid.UUID,
     peers_file: Path | None,
 ) -> NodeOut:  # fmt: skip
-    node = await _named(session, name)
+    node = await _worker(session, target)
     if node.status == "revoked":
         raise ClusterError(
             409, "node_revoked", "the node is revoked: join it again with a new token"
         )
     node.status = "active"
+    if journal is not None:
+        journal.stage_audit(
+            session, AuditEventType.NODE_APPROVED, actor_principal_id=actor,
+            details={"node": node.name, "node_id": str(node.id)},
+        )  # fmt: skip
     await session.commit()
     await write_peers(session, peers_file)
-    if journal is not None:
-        await journal.audit(
-            AuditEventType.NODE_APPROVED, actor_principal_id=actor, details={"node": name}
-        )
     return node_out(node)
 
 
 async def revoke(
-    session: AsyncSession, journal: Journal | None, actor: uuid.UUID | None, name: str,
+    session: AsyncSession, journal: Journal | None, actor: uuid.UUID | None,
+    target: str | uuid.UUID,
     peers_file: Path | None,
 ) -> NodeOut:  # fmt: skip
     """Revoke: node token rejected, peer removed, node Instances lost (Deployment Degraded)."""
-    node = await _named(session, name)
-    node.status = "revoked"
-    await _lose_instances(session, node)
+    node = await _worker(session, target)
+    if node.status != "revoked":
+        node.status = "revoked"
+        await _lose_instances(session, node)
+        if journal is not None:
+            journal.stage_audit(
+                session, AuditEventType.NODE_REVOKED, actor_principal_id=actor,
+                details={"node": node.name, "node_id": str(node.id)},
+            )  # fmt: skip
     await session.commit()
     await write_peers(session, peers_file)
-    if journal is not None:
-        await journal.audit(
-            AuditEventType.NODE_REVOKED, actor_principal_id=actor, details={"node": name}
-        )
     return node_out(node)
 
 
@@ -294,6 +334,8 @@ async def write_peers(session: AsyncSession, path: Path | None) -> None:
     """
     if path is None:
         return
+    # Publish the latest committed peers under the same lock across API/CLI processes.
+    await lock_cluster(session)
     nodes = (
         await session.scalars(
             select(Node).where(Node.role == "worker", Node.status.in_(("active", "lost")))
@@ -307,12 +349,20 @@ async def write_peers(session: AsyncSession, path: Path | None) -> None:
     )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.chmod(0o600)
-        tmp.replace(path)
-    except OSError:
+        if not path.is_file() or path.read_text(encoding="utf-8", errors="replace") != text:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+    except OSError as exc:
         log.exception("%s not written: tunnel peers not updated", path)
+        raise ClusterError(
+            503,
+            "node_peer_sync_failed",
+            "the node state was saved, but the WireGuard peers could not be updated. "
+            "Check the cluster directory on the main node. Peer publication retries automatically.",
+        ) from exc
+    await session.commit()
 
 
 async def authenticate(session: AsyncSession, token: str) -> Node | None:
@@ -347,6 +397,10 @@ async def heartbeat(
     got a GPU later, gets its model servers here. Cards never disappear from a report silently:
     a server is only added.
     """
+    await lock_cluster(session)
+    await session.refresh(node)
+    if node.status == "revoked":
+        raise ClusterError(401, "invalid_node_token", "the node is revoked")
     back = node.status == "lost"
     node.last_seen_at = now()
     over: dict[str, Any] | None = None
@@ -371,14 +425,13 @@ async def heartbeat(
         await ensure_servers(session, node)
     if back:
         node.status = "active"
-    await session.commit()
     if back and journal is not None:
-        await journal.audit(AuditEventType.NODE_BACK, details={"node": node.name})
+        journal.stage_audit(session, AuditEventType.NODE_BACK, details={"node": node.name})
     if over is not None:
         log.warning("node %s reports %s GPUs: over the Community limit", node.name,
                     over["gpu_count"])  # fmt: skip
         if journal is not None:
-            await journal.audit(AuditEventType.NODE_OVER_LIMIT, details=over)
+            journal.stage_audit(session, AuditEventType.NODE_OVER_LIMIT, details=over)
 
 
 async def _lose_instances(session: AsyncSession, node: Node) -> None:
@@ -391,6 +444,7 @@ async def _lose_instances(session: AsyncSession, node: Node) -> None:
 
 async def sweep_lost(session: AsyncSession, journal: Journal | None) -> list[str]:
     """A worker node silent for ``LOST_AFTER`` is unreachable; its Instances are ``lost``."""
+    await lock_cluster(session)
     stale = (
         await session.scalars(
             select(Node).where(
@@ -411,13 +465,19 @@ async def sweep_lost(session: AsyncSession, journal: Journal | None) -> list[str
 
 
 async def heartbeat_loop(
-    sessions: async_sessionmaker[AsyncSession], journal: Journal, interval_s: float = 15
+    sessions: async_sessionmaker[AsyncSession],
+    journal: Journal,
+    interval_s: float = 15,
+    *,
+    peers_file: Path | None = None,
 ) -> None:
     while True:
         try:
             async with sessions() as s:
                 await sweep_lost(s, journal)
                 await failover_default(s, journal)  # change field-fixes-0-7
+                if peers_file is not None and await get_setting(s, SETTINGS_KEY):
+                    await write_peers(s, peers_file)
         except Exception:  # noqa: BLE001
             log.exception("node heartbeat check failed")
         await asyncio.sleep(interval_s)

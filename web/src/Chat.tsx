@@ -166,10 +166,10 @@ export default function Chat() {
 
   // The current conversation's agent determines the available models; without a conversation, the agent for a new one.
   const agentId = conversations.find((c) => c.id === current)?.agent_id
-  const agent =
-    agents.find((a) => a.id === agentId) ??
-    agents.find((a) => a.name === newAgent) ??
-    agents.find((a) => a.default)
+  // A Namespace may have no document-assistant: then its first chat agent starts a conversation
+  const fallback = agents.find((a) => a.default) ?? agents[0]
+  const agent = agents.find((a) => a.id === agentId) ?? agents.find((a) => a.name === newAgent) ?? fallback
+  const startWith = newAgent || fallback?.name
   const agentName = agent?.name
 
   useEffect(() => {
@@ -278,7 +278,7 @@ export default function Chat() {
   }, [])
 
   const newConversation = async () => {
-    const r = await createConversation(newAgent || undefined)
+    const r = await createConversation(startWith)
     if (r.status !== 201 || !r.body) {
       setNotice('Could not create a conversation: the agent is not registered or is disabled.')
       return
@@ -294,7 +294,7 @@ export default function Chat() {
   const send = async (text: string) => {
     let id = current
     if (!id) {
-      const r = await createConversation(newAgent || undefined)
+      const r = await createConversation(startWith)
       if (r.status !== 201 || !r.body) {
         setNotice('Could not create a conversation: the agent is not registered or is disabled.')
         return
@@ -365,7 +365,7 @@ export default function Chat() {
                 <select
                   id={id}
                   className="a3-input"
-                  value={newAgent || (agents.find((a) => a.default)?.name ?? '')}
+                  value={startWith ?? ''}
                   onChange={(e) => setNewAgent(e.target.value)}
                 >
                   {agents.map((a) => (
@@ -392,6 +392,12 @@ export default function Chat() {
       controls={
         <>
           {notice && <Notice tone="error">{notice}</Notice>}
+          {state.kind === 'ready' && agents.length === 0 && (
+            <Notice tone="info">
+              No agent of this Namespace takes chat questions. Deploy an agent with the chat trigger here on
+              the <a href="#agents">Agents</a> page, or choose another Namespace.
+            </Notice>
+          )}
           <div className="a3-chat-fields">
             {agent && (
               <Field label="Agent">

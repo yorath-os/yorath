@@ -16,8 +16,11 @@ from yorath.control.model import (
     AgentRevision,
     ApiKey,
     DataAsset,
+    DeploymentKey,
     Execution,
     ExecutionAttempt,
+    ExecutionTrigger,
+    Namespace,
     Principal,
 )
 
@@ -28,6 +31,7 @@ class EventOut(BaseModel):
     id: uuid.UUID
     occurred_at: datetime
     event_type: str
+    namespace: str
     execution_id: uuid.UUID | None
     parent_execution_id: uuid.UUID | None
     actor: str | None
@@ -75,10 +79,49 @@ class SpanOut(BaseModel):
     attributes: dict[str, Any]
 
 
+class RunStep(BaseModel):
+    """One call of an external run (decision 50): a tool through a slot, a model, or a call refused
+    before it reached either. Never a key, token or secret of a Connection."""
+
+    at: datetime
+    kind: str  # tool | llm | denied
+    slot: str | None = None
+    operation: str | None = None
+    connection: str | None = None
+    model: str | None = None
+    decision: str  # permit | deny
+    reason: str | None = None
+    code: str | None = None
+    data_class: str | None = None
+    sources: list[str] = []
+    documents: list[str] = []
+    result_ids: dict[str, Any] = {}
+    withheld: int | None = None
+    replayed: bool = False
+    # the outcome of a write: done, or unknown when the server did not answer in time
+    result_state: str | None = None
+    source_address: str | None = None
+
+
+class RunOut(BaseModel):
+    """What the journal shows of a run of an external workflow."""
+
+    run: str | None  # X-Yorath-Run; None: one call without it
+    deployment_id: uuid.UUID | None
+    deployment_key: str | None  # its prefix
+    service_account: str | None
+    claimed: dict[str, str] | None
+    claimed_note: str = "claimed, not verified"
+    source_address: str | None
+    previous_execution_id: uuid.UUID | None
+    steps: list[RunStep]
+
+
 class ExecutionDetail(BaseModel):
     chain: list[ChainItem]
     events: list[EventOut]
     spans: list[SpanOut]
+    run: RunOut | None = None
 
 
 async def _names(session: AsyncSession, column: Any, name: Any, ids: set[Any]) -> dict[Any, Any]:
@@ -103,11 +146,15 @@ async def _events_out(session: AsyncSession, events: list[AuditEvent]) -> list[E
         {e.agent_revision_id for e in events},
     )
     assets = await _names(session, DataAsset.id, DataAsset.name, {e.data_asset_id for e in events})
+    namespaces = await _names(
+        session, Namespace.id, Namespace.name, {e.namespace_id for e in events}
+    )
     return [
         EventOut(
             id=e.id,
             occurred_at=e.occurred_at,
             event_type=e.event_type.value,
+            namespace=namespaces.get(e.namespace_id, ""),
             execution_id=e.execution_id,
             parent_execution_id=e.parent_execution_id,
             actor=principals.get(e.actor_principal_id),
@@ -132,13 +179,17 @@ async def _events_out(session: AsyncSession, events: list[AuditEvent]) -> list[E
 async def list_events(
     session: AsyncSession,
     *,
+    namespace_id: uuid.UUID | None,
     agent: str | None = None,
     user: uuid.UUID | None = None,
     decision: Decision | None = None,
     before: datetime | None = None,
     limit: int = 50,
 ) -> list[EventOut]:
+    """``namespace_id`` None: every Namespace (the owner)."""
     query = select(AuditEvent).order_by(AuditEvent.occurred_at.desc()).limit(limit)
+    if namespace_id is not None:
+        query = query.where(AuditEvent.namespace_id == namespace_id)
     if agent:
         query = query.join(Agent, Agent.id == AuditEvent.agent_id).where(Agent.name == agent)
     if user:
@@ -197,7 +248,7 @@ async def execution_detail(session: AsyncSession, execution: Execution) -> Execu
                 (ExecutionAttempt.execution_id == Execution.id)
                 & (ExecutionAttempt.attempt_no == 1),
             )
-            .where(Execution.id.in_(ids))
+            .where(Execution.id.in_(ids), Execution.namespace_id == execution.namespace_id)
             .order_by(Execution.created_at)
         )
     ).all()
@@ -211,16 +262,29 @@ async def execution_detail(session: AsyncSession, execution: Execution) -> Execu
     events = (
         await session.scalars(
             select(AuditEvent)
-            .where(AuditEvent.execution_id.in_(ids))
+            .where(
+                AuditEvent.execution_id.in_(ids),
+                AuditEvent.namespace_id == execution.namespace_id,
+            )
             .order_by(AuditEvent.occurred_at)
         )
     ).all()
     spans = (
         await session.scalars(
-            select(TraceSpan).where(TraceSpan.execution_id.in_(ids)).order_by(TraceSpan.started_at)
+            select(TraceSpan)
+            .where(
+                TraceSpan.execution_id.in_(ids), TraceSpan.namespace_id == execution.namespace_id
+            )
+            .order_by(TraceSpan.started_at)
         )
     ).all()
+    run = (
+        await _run(session, execution, list(events), list(spans), principals)
+        if execution.trigger is ExecutionTrigger.EXTERNAL
+        else None
+    )
     return ExecutionDetail(
+        run=run,
         chain=[
             ChainItem(
                 id=e.id,
@@ -256,3 +320,87 @@ async def execution_detail(session: AsyncSession, execution: Execution) -> Execu
             for s in spans
         ],
     )
+
+
+def _operation(slot: str | None, raw: Any) -> str | None:
+    """``<slot>.<operation>`` as the workflow calls it: ``contracts.search``, not the tool."""
+    from yorath.control.deployments.bindings import OPERATION_TOOLS
+
+    if not raw:
+        return None
+    name = str(raw).rsplit(".", 1)[-1].split("__")[-1]
+    name = {tool: op for op, tool in OPERATION_TOOLS.items()}.get(name, name)
+    return f"{slot}.{name}" if slot else name
+
+
+def _step_of_span(span: TraceSpan) -> RunStep | None:
+    a = span.attributes or {}
+    if span.kind.value == "llm":
+        return RunStep(
+            at=span.started_at, kind="llm", model=span.model or a.get("gen_ai.request.model"),
+            decision="permit", data_class=a.get("yorath.data_class"),
+        )  # fmt: skip
+    if span.kind.value != "tool":
+        return None
+    code = a.get("yorath.result.code")
+    denied = code == "runtime_class_exceeded"
+    state = a.get("yorath.idempotency.state") or (
+        "unknown" if a.get("yorath.result.outcome") == "unknown"
+        else "done" if a.get("yorath.idempotency.key") else None
+    )  # fmt: skip
+    slot = a.get("yorath.slot")
+    operation = a.get("yorath.operation") or a.get("gen_ai.tool.name")
+    return RunStep(
+        at=span.started_at, kind="tool", slot=slot,
+        operation=_operation(slot, operation),
+        connection=a.get("yorath.connection"),
+        decision="deny" if denied else "permit", code=code,
+        data_class=a.get("yorath.tool.data_class"),
+        sources=list(a.get("yorath.assets.allowed") or []),
+        documents=list(a.get("yorath.documents") or []),
+        result_ids=dict(a.get("yorath.result.ids") or {}),
+        withheld=a.get("yorath.withheld"), replayed=bool(a.get("yorath.replayed")),
+        result_state=state, source_address=a.get("yorath.source_address"),
+    )  # fmt: skip
+
+
+async def _run(
+    session: AsyncSession,
+    execution: Execution,
+    events: list[AuditEvent],
+    spans: list[TraceSpan],
+    principals: dict[Any, Any],
+) -> RunOut:
+    key = (
+        await session.get(DeploymentKey, execution.deployment_key_id)
+        if execution.deployment_key_id
+        else None
+    )
+    steps = [step for s in spans if s.execution_id == execution.id
+             and (step := _step_of_span(s)) is not None]  # fmt: skip
+    for e in events:
+        # a call refused before the tool and the model has no span: its audit is the step
+        if e.execution_id != execution.id or e.decision is not Decision.DENY or not e.tool:
+            continue
+        details = e.details or {}
+        if details.get("code") == "runtime_class_exceeded" and details.get("withheld"):
+            continue  # a passage held back inside a call that did happen: shown on its step
+        slot = details.get("slot")
+        operation = details.get("operation")
+        steps.append(
+            RunStep(
+                at=e.occurred_at, kind="denied", slot=slot,
+                operation=_operation(slot, operation or e.tool),
+                connection=details.get("connection"), model=e.model, decision="deny",
+                reason=e.reason, code=details.get("code") or "policy_denied",
+                data_class=e.data_class.value if e.data_class else None,
+            )
+        )  # fmt: skip
+    steps.sort(key=lambda s: s.at)
+    return RunOut(
+        run=execution.correlation_id, deployment_id=execution.deployment_id,
+        deployment_key=f"{key.prefix}…" if key else None,
+        service_account=principals.get(execution.effective_principal_id),
+        claimed=execution.claimed_context, source_address=execution.source_address,
+        previous_execution_id=execution.previous_execution_id, steps=steps,
+    )  # fmt: skip

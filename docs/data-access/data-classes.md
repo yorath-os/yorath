@@ -18,7 +18,7 @@ Every data source, every model, every agent and every server has a data class. T
 |---|---|
 | A data source (Data screen) | the class of everything read from it |
 | A model | the highest class the model may receive: the local model accepts all, an external model through OpenRouter only Public and Internal by default |
-| An agent (`max_data_class` in its file) | the highest class the agent may read |
+| A slot of an agent (`max_class` in its file) | the highest class the agent may read through that slot, whatever source its Deployment binds to it |
 | A tool that sends data out (`web_search`) | not called when the conversation already holds data above its class |
 | A server in a cluster | the classes a model on that server may receive — [Trust levels of servers](../cluster/trust-levels.md) |
 

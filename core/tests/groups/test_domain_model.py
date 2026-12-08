@@ -7,6 +7,7 @@ from sqlalchemy import inspect, select, text
 
 from tests.fixtures.world import make_agent, make_user
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     AgentMode,
     AttemptStatus,
     Cluster,
@@ -48,6 +49,8 @@ async def test_migration_created_tables_and_reference_rows(sessions):
             "codex",
             "openclaw",
             "hermes",
+            "dify",
+            "external",
         }
 
 
@@ -58,6 +61,7 @@ async def test_delegation_chain_keeps_effective_principal(session):
     research = await make_agent(session, "research-agent", AgentMode.DELEGATED)
 
     e1 = Execution(
+        namespace_id=DEFAULT_NAMESPACE_ID,
         agent_revision_id=da.id,
         initiated_by_principal_id=anna.id,
         effective_principal_id=anna.id,
@@ -68,6 +72,7 @@ async def test_delegation_chain_keeps_effective_principal(session):
     session.add(e1)
     await session.flush()
     e2 = Execution(
+        namespace_id=DEFAULT_NAMESPACE_ID,
         agent_revision_id=research.id,
         initiated_by_principal_id=anna.id,
         effective_principal_id=anna.id,
@@ -102,11 +107,17 @@ async def test_autonomous_execution_runs_as_service_account(session):
     await session.flush()
 
     cluster_id = await session.scalar(select(Cluster.id))
-    deployment = Deployment(agent_revision_id=pagey.id, cluster_id=cluster_id)
+    deployment = Deployment(
+        namespace_id=DEFAULT_NAMESPACE_ID,
+        agent_id=pagey.agent_id,
+        agent_revision_id=pagey.id,
+        cluster_id=cluster_id,
+    )
     session.add(deployment)
     await session.flush()
 
     e3 = Execution(
+        namespace_id=DEFAULT_NAMESPACE_ID,
         agent_revision_id=pagey.id,
         deployment_id=deployment.id,
         initiated_by_principal_id=svc.id,
@@ -153,6 +164,7 @@ async def test_schema_allows_second_attempt_and_forbids_duplicate_no(session):
     anna = await make_user(session, "anna2")
     da = await make_agent(session, "da2", AgentMode.DELEGATED)
     e = Execution(
+        namespace_id=DEFAULT_NAMESPACE_ID,
         agent_revision_id=da.id,
         initiated_by_principal_id=anna.id,
         effective_principal_id=anna.id,
@@ -177,10 +189,11 @@ async def test_status_check_constraint(session):
     with pytest.raises(Exception, match="ck_executions_execution_status"):
         await session.execute(
             text(
-                "insert into executions (id, agent_revision_id, initiated_by_principal_id, "
-                "effective_principal_id, trigger, status) "
-                "values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+                "insert into executions (id, namespace_id, agent_revision_id, "
+                "initiated_by_principal_id, effective_principal_id, trigger, status) "
+                "values (gen_random_uuid(), :ns, gen_random_uuid(), gen_random_uuid(), "
                 "gen_random_uuid(), 'event', 'bogus')"
-            )
+            ),
+            {"ns": DEFAULT_NAMESPACE_ID},
         )
     await session.rollback()

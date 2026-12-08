@@ -30,9 +30,12 @@ from yorath.control.model import (
     ModelServer,
     Node,
     PlacementStatus,
+    current_node_by_name,
     get_setting,
+    lock_cluster,
     set_setting,
 )
+from yorath.control.namespaces.service import grant_model_to_default
 from yorath.control.setup.budget import fits, footprint
 from yorath.control.setup.hardware import HardwareInfo, local_window
 from yorath.control.setup.ollama import LOCAL_CHAT, LOCAL_EMBEDDINGS, OllamaClient
@@ -56,21 +59,6 @@ class PlacementError(Exception):
 def catalog_name(model_id: str) -> str:
     """``qwen3.5:9b`` → ``local/qwen3.5:9b``; a full catalog name stays as it is."""
     return model_id if model_id.startswith("local/") else f"local/{model_id}"
-
-
-LOCAL_ANY = "local/*"  # in an agent card: every local chat model of the catalog
-
-
-def card_allows(models: list[str], name: str) -> bool:
-    """Is the model in the agent card's list; ``local/*`` covers every local chat model."""
-    if name in models:
-        return True
-    return LOCAL_ANY in models and name.startswith("local/") and name != LOCAL_EMBEDDINGS
-
-
-def card_rank(models: list[str], name: str) -> int:
-    """Order of a model in the card: listed ones first, in the card's order."""
-    return models.index(name) if name in models else len(models)
 
 
 def server_specs(role: str, gpu_count: int, has_model: bool) -> list[tuple[str, list[int]]]:
@@ -212,9 +200,11 @@ async def set_default(
             allowed_data_classes=[],
         )  # fmt: skip
         session.add(alias)
+        await grant_model_to_default(session, alias)
     alias.alias_of = target.id
     _mirror(alias, target)
     await session.commit()
+    await _models_changed(session)
     if source != "failover":  # the panel, the CLI or the wizard: the owner decided
         await note_manual_default(session, target.name)
     if journal is not None:
@@ -395,6 +385,7 @@ async def dismiss_failover(session: AsyncSession) -> None:
 
 class PlacementOut(BaseModel):
     node: str
+    node_id: uuid.UUID
     server: str
     status: str
     detail: str | None
@@ -425,6 +416,7 @@ class ServerModel(BaseModel):
 
 class ServerOut(BaseModel):
     id: uuid.UUID
+    node_id: uuid.UUID
     main: bool = False
     window: int | None = None  # context window a model gets on this server
     recommended: str | None = None  # the model the hardware table picks for this server
@@ -475,7 +467,7 @@ async def catalog(session: AsyncSession) -> list[CatalogModel]:
                 default=target is not None and target.id == m.id,
                 placements=[
                     PlacementOut(
-                        node=n.name, server=s.name, status=p.status.value,
+                        node=n.name, node_id=n.id, server=s.name, status=p.status.value,
                         detail=p.status_detail, progress=p.progress, node_status=n.status,
                     )
                     for p, s, n in placed
@@ -486,17 +478,19 @@ async def catalog(session: AsyncSession) -> list[CatalogModel]:
     return sorted(out, key=lambda c: (not c.default, c.name))
 
 
-async def servers(session: AsyncSession, manifest: Manifest | None = None) -> list[ServerOut]:
+async def servers(
+    session: AsyncSession, manifest: Manifest | None = None, *, include_revoked: bool = False
+) -> list[ServerOut]:
     """Every model server of the cluster and the chat model on it; with the manifest, also what each
     server would give a model: window, recommended model, the catalog with memory estimates."""
-    rows = (
-        await session.execute(
-            select(ModelServer, Node)
-            .join(Node, Node.id == ModelServer.node_id)
-            .where(Node.status != "revoked")
-            .order_by(Node.role, Node.name, ModelServer.name)
-        )
-    ).all()
+    query = (
+        select(ModelServer, Node)
+        .join(Node, Node.id == ModelServer.node_id)
+        .order_by(Node.role, Node.name, ModelServer.name)
+    )
+    if not include_revoked:
+        query = query.where(Node.status != "revoked")
+    rows = (await session.execute(query)).all()
     on = {
         p.model_server_id: (p, m)
         for p, m in (
@@ -512,13 +506,13 @@ async def servers(session: AsyncSession, manifest: Manifest | None = None) -> li
         p, m = on.get(s.id, (None, None))
         has_gpu = bool(s.gpu_indexes)
         row = ServerOut(
-            id=s.id, main=n.role == "main",
+            id=s.id, node_id=n.id, main=n.role == "main",
             node=n.name, server=s.name, gpus=list(s.gpu_indexes),
             gpu=n.gpu if has_gpu else None, vram_gb=n.vram_gb if has_gpu else None,
             slots=s.slots, model=m.name if m else None,
             status=p.status.value if p else None, node_status=n.status,
         )  # fmt: skip
-        if manifest is not None:
+        if manifest is not None and n.status != "revoked":
             hw = server_hardware(n, s)
             row.window = local_window(manifest, hw)
             row.recommended = manifest.tier_for(hw.vcpu, hw.ram_gb, hw.vram_gb).model
@@ -568,10 +562,13 @@ class Plan:
 
 
 async def _node(session: AsyncSession, name: str | None) -> Node:
-    query = select(Node).where(Node.name == name) if name else select(Node).where(
-        Node.role == "main"
-    ).order_by(Node.created_at).limit(1)  # fmt: skip
-    node = await session.scalar(query)
+    node = (
+        await current_node_by_name(session, name)
+        if name
+        else await session.scalar(
+            select(Node).where(Node.role == "main").order_by(Node.created_at).limit(1)
+        )
+    )
     if node is None:
         raise PlacementError(404, "node_not_found", f"node {name or 'main'} does not exist")
     return node
@@ -689,6 +686,20 @@ async def _drop_placement(
     return node.name, server.name
 
 
+async def _recheck_deployments(session: AsyncSession) -> None:
+    """A model left the catalog (disabled): a Deployment bound to it is checked again."""
+    from yorath.control.deployments.service import recheck
+
+    await recheck(session)
+
+
+async def _models_changed(session: AsyncSession) -> None:
+    """A model joined the catalog or the pointer moved: the built-in Deployments bind it."""
+    from yorath.control.setup.ollama import models_changed
+
+    await models_changed(session)
+
+
 async def _forget_if_unplaced(session: AsyncSession, model: ModelResource) -> bool:
     """A catalog model without placements leaves the catalog unless ``default`` points at it.
 
@@ -767,7 +778,7 @@ async def place(
                 allowed_data_classes=CLASS_ORDER, context_length=p.window,
             )  # fmt: skip
             s.add(model)
-            await s.flush()
+            await grant_model_to_default(s, model)
         if not leaving:  # on a move the old servers keep their window until the new one is ready
             model.context_length = p.window
         model.enabled = True
@@ -784,6 +795,7 @@ async def place(
             row.status, row.status_detail, row.progress = PlacementStatus.PULLING, None, 0
             row.updated_at = utcnow()
         await s.commit()
+        await _models_changed(s)
         model_pk, server_ids = model.id, [srv.id for srv in p.servers]
         base = server_url(ollama_url, p.node, p.servers[0])
         node_label, server_names = p.node.name, [srv.name for srv in p.servers]
@@ -896,8 +908,9 @@ async def place(
     async with sessions() as s:
         for _, old_model in p.replaced:
             old = await s.get(ModelResource, old_model.id)
-            if old is not None:
-                await _forget_if_unplaced(s, old)
+            if old is not None and await _forget_if_unplaced(s, old):
+                await s.commit()
+                await _recheck_deployments(s)
         await s.commit()
     no_tools = caps is not None and "tools" not in caps
     yield (
@@ -949,6 +962,8 @@ async def remove(
     model_id = row.model_id
     forgotten = await _forget_if_unplaced(session, row)
     await session.commit()
+    if forgotten:
+        await _recheck_deployments(session)
     if journal is not None:
         await journal.audit(
             AuditEventType.MODEL_REMOVED,
@@ -969,6 +984,7 @@ async def set_node_classes(
     if unknown or not classes:
         raise PlacementError(400, "unknown_class", f"data classes are {', '.join(CLASS_ORDER)}")
     wanted = [c for c in CLASS_ORDER if c in classes]
+    await lock_cluster(session)
     node = await _node(session, node_name)
     rows = (
         await session.execute(

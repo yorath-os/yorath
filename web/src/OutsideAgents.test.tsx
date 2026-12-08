@@ -58,7 +58,9 @@ describe('OutsideAgents', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Connect openclaw on vm13234' }))
     await userEvent.click(screen.getByRole('button', { name: 'Create a key' }))
     expect(api.bodyOf('POST /api/api-keys')).toEqual({ name: 'openclaw-vm13234' })
-    expect(await screen.findByText('yorath_key_SECRET')).toBeInTheDocument()
+    expect(await screen.findByLabelText('Key')).toHaveTextContent('yorath_key_SECRET')
+    expect(screen.getByRole('button', { name: 'Copy: Key' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy: OpenClaw settings' })).toBeInTheDocument()
     const config = screen.getByLabelText('OpenClaw settings')
     expect(config).toHaveTextContent('export YORATH_API_KEY=yorath_key_SECRET')
     expect(config).toHaveTextContent(

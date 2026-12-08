@@ -6,14 +6,11 @@ export const endpointUrl = () => `${window.location.origin}/v1`
 
 export const CA_FILE = 'yorath-root-ca.crt'
 
-// An agent key calls only agent/<name>; a key without an agent calls model-api models
-const callModel = (agent: string | null) => (agent ? `agent/${agent}` : 'local/default')
-
-export const curlExample = (key: string, ca: boolean, agent: string | null) =>
+export const curlExample = (key: string, ca: boolean, model: string) =>
   `curl ${ca ? `--cacert ${CA_FILE} ` : ''}${endpointUrl()}/chat/completions \\\n` +
   `  -H "Authorization: Bearer ${key}" \\\n` +
   `  -H "Content-Type: application/json" \\\n` +
-  `  -d '{"model": "${callModel(agent)}", "messages": [{"role": "user", "content": "Hello"}]}'`
+  `  -d '{"model": "${model}", "messages": [{"role": "user", "content": "Hello"}]}'`
 
 // The root certificate is served only with the internal CA (Caddy, /yorath-root-ca.crt); otherwise 404
 export const useOwnCa = () => {
@@ -32,10 +29,10 @@ export const useOwnCa = () => {
   return ca
 }
 
-// The certificate on the client machine: copied from the server, or downloaded and checked by its fingerprint
-export const caCommands = () =>
-  `scp root@${window.location.hostname}:/opt/yorath/installer/${CA_FILE} .\n` +
-  `# or download it and compare its fingerprint with the one shown here:\n` +
+// The certificate on the client machine (field-fixes-0-7): copied from the server over SSH, or downloaded and
+// checked by its fingerprint
+export const caScp = () => `scp root@${window.location.hostname}:/opt/yorath/installer/${CA_FILE} .`
+export const caDownload = () =>
   `curl -k -o ${CA_FILE} ${window.location.origin}/${CA_FILE}\n` +
   `openssl x509 -in ${CA_FILE} -noout -fingerprint -sha256`
 

@@ -1,0 +1,30 @@
+# Catalog of Egress Resource templates (decision 51): checked addresses of well-known services.
+# A template opens nothing by itself: the admin of a Namespace makes a resource of it with one
+# action, and from then on it is an ordinary resource that does not follow this file.
+# Every template is read-only: the gateway lets GET, HEAD and OPTIONS through.
+templates:
+  - name: pypi
+    title: Python Package Index
+    kind: external_service
+    hosts: [pypi.org, files.pythonhosted.org]
+  - name: npm
+    title: npm registry
+    kind: external_service
+    hosts: [registry.npmjs.org]
+  - name: github
+    title: GitHub (pages, API, raw files, release downloads)
+    kind: external_service
+    hosts:
+      - github.com
+      - api.github.com
+      - raw.githubusercontent.com
+      - objects.githubusercontent.com
+      - codeload.github.com
+  - name: dify-marketplace
+    title: Dify plugin marketplace
+    kind: external_service
+    hosts: [marketplace.dify.ai, .r2.cloudflarestorage.com]
+  - name: openrouter
+    title: OpenRouter model list (read-only; calling a model needs a resource with write)
+    kind: external_service
+    hosts: [openrouter.ai]

@@ -21,6 +21,7 @@ from yorath.control.journal import (
 )
 from yorath.control.journal.events import llm_attributes
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     AgentMode,
     DataClass,
     Execution,
@@ -35,6 +36,7 @@ async def make_execution(session) -> Execution:
     anna = await make_user(session, "anna-j")
     rev = await make_agent(session, "da-j", AgentMode.DELEGATED)
     e = Execution(
+        namespace_id=DEFAULT_NAMESPACE_ID,
         agent_revision_id=rev.id,
         initiated_by_principal_id=anna.id,
         effective_principal_id=anna.id,
@@ -52,12 +54,15 @@ async def test_span_records_start_end_and_attributes(sessions, session):
         e.id,
         "chat gemma4:e2b",
         SpanKind.LLM,
+        namespace_id=e.namespace_id,
         model="gemma4:e2b",
         attributes=llm_attributes(provider="ollama", request_model="gemma4:e2b"),
     ) as span:
         span.attributes[GenAI.INPUT_TOKENS] = 10
         span.attributes[GenAI.OUTPUT_TOKENS] = 3
-    async with journal.span(e.id, "search_docs", SpanKind.TOOL, parent_span_id=span.span_id):
+    async with journal.span(
+        e.id, "search_docs", SpanKind.TOOL, namespace_id=e.namespace_id, parent_span_id=span.span_id
+    ):
         pass
 
     rows = (
@@ -77,7 +82,7 @@ async def test_span_marks_error_on_exception(sessions, session):
     e = await make_execution(session)
     journal = Journal(sessions)
     with pytest.raises(RuntimeError):
-        async with journal.span(e.id, "boom", SpanKind.TOOL):
+        async with journal.span(e.id, "boom", SpanKind.TOOL, namespace_id=e.namespace_id):
             raise RuntimeError("tool failed")
     row = await session.scalar(select(TraceSpan).where(TraceSpan.execution_id == e.id))
     assert row.status is SpanStatus.ERROR and row.ended_at is not None
@@ -90,6 +95,7 @@ async def test_audit_policy_denied_has_chain_fields(sessions, session):
     await journal.audit(
         AuditEventType.POLICY_DENIED,
         execution_id=e.id,
+        namespace_id=e.namespace_id,
         actor_principal_id=e.initiated_by_principal_id,
         effective_principal_id=e.effective_principal_id,
         agent_revision_id=e.agent_revision_id,
@@ -108,7 +114,9 @@ async def test_audit_policy_denied_has_chain_fields(sessions, session):
 @pytest.mark.covers("INV-AUD-1")
 async def test_audit_is_append_only(sessions, session):
     eid = (await make_execution(session)).id  # the rollback below resets the object attributes
-    await Journal(sessions).audit(AuditEventType.EXECUTION_STARTED, execution_id=eid)
+    await Journal(sessions).audit(
+        AuditEventType.EXECUTION_STARTED, execution_id=eid, namespace_id=DEFAULT_NAMESPACE_ID
+    )
     with pytest.raises(DBAPIError, match="append-only"):
         await session.execute(
             text("update audit_events set reason = 'x' where execution_id = :id"), {"id": eid}
@@ -131,6 +139,7 @@ async def test_purge_traces_keeps_recent_spans_and_audit(sessions, session):
     e = await make_execution(session)
     old = TraceSpan(
         trace_id=e.id,
+        namespace_id=e.namespace_id,
         span_id="00" * 8,
         name="old",
         kind=SpanKind.EXECUTION,
@@ -138,11 +147,18 @@ async def test_purge_traces_keeps_recent_spans_and_audit(sessions, session):
         started_at=utcnow() - timedelta(days=40),
     )
     fresh = TraceSpan(
-        trace_id=e.id, span_id="11" * 8, name="fresh", kind=SpanKind.EXECUTION, execution_id=e.id
+        trace_id=e.id,
+        namespace_id=e.namespace_id,
+        span_id="11" * 8,
+        name="fresh",
+        kind=SpanKind.EXECUTION,
+        execution_id=e.id,
     )
     session.add_all([old, fresh])
     await session.commit()
-    await Journal(sessions).audit(AuditEventType.EXECUTION_FINISHED, execution_id=e.id)
+    await Journal(sessions).audit(
+        AuditEventType.EXECUTION_FINISHED, execution_id=e.id, namespace_id=e.namespace_id
+    )
 
     removed = await purge_traces(session, retention_days=30)
     assert removed >= 1

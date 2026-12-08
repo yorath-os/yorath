@@ -37,7 +37,7 @@ function Choices({
   onChange,
 }: {
   legend: string
-  items: { name: string; note: string }[]
+  items: { name: string; label?: string; note: string }[]
   chosen: string[]
   onChange: (next: string[]) => void
 }) {
@@ -51,7 +51,7 @@ function Choices({
             checked={chosen.includes(i.name)}
             onChange={() => onChange(toggled(chosen, i.name))}
           />{' '}
-          {i.name} <small>{i.note}</small>
+          {i.label ?? i.name} <small>{i.note}</small>
         </label>
       ))}
     </fieldset>
@@ -93,17 +93,38 @@ export default function AgentForm({
       }
       const local = o.body.models.filter((m) => !m.external).map((m) => m.name)
       const card = source?.revision?.card
-      const known = <T extends { name: string }>(items: T[]) => new Set(items.map((i) => i.name))
-      const tools = known(o.body.tools)
-      const assets = known(o.body.assets)
-      const models = known(o.body.models)
+      // from the example: the tools its slots give and the resources its Deployment here binds
+      const bound = source?.deployment?.bindings ?? {}
+      const requires = source?.deployment?.requires ?? card?.requires ?? {}
+      const offered = new Set(o.body.tools.map((t) => t.name))
+      const tools = Object.entries(requires).flatMap(([slot, s]) =>
+        s.kind === 'data'
+          ? s.operations.includes('query')
+            ? ['query_records']
+            : ['search_docs']
+          : s.kind === 'tool'
+            ? (bound[slot] ?? [])
+            : [],
+      )
+      const dataSlots = Object.entries(requires).filter(([, s]) => s.kind === 'data')
+      const names = new Set(dataSlots.flatMap(([slot]) => bound[slot] ?? []))
+      const modelSlot = Object.entries(requires).find(([, s]) => s.kind === 'model')?.[0]
+      const models = new Set(o.body.models.map((m) => m.name))
+      const chosenTools = [...new Set(tools)].filter((t) => offered.has(t))
+      // a source is kept only with the tool that reads its kind
+      const reads = (kind: string) =>
+        chosenTools.includes(kind === 'records' ? 'query_records' : 'search_docs')
       setOptions(o.body)
       setForm((f) => ({
         description: source?.description ?? f.description,
         instructions: text?.status === 200 ? text.body.instructions : f.instructions,
-        data: card ? card.data.filter((d) => assets.has(d)) : f.data,
-        tools: card ? card.tools.map((t) => t.name).filter((t) => tools.has(t)) : f.tools,
-        models: card ? card.models.filter((m) => models.has(m)) : local,
+        data: source
+          ? o.body.assets
+              .filter((a) => (names.has(a.name) || names.has(a.id)) && reads(a.kind))
+              .map((a) => a.id)
+          : f.data,
+        tools: source ? chosenTools : f.tools,
+        models: source && modelSlot ? (bound[modelSlot] ?? []).filter((m) => models.has(m)) : local,
         api: card ? card.triggers.includes('api') : false,
       }))
     }
@@ -177,7 +198,11 @@ export default function AgentForm({
             </Field>
             <Choices
               legend="Sources"
-              items={options.assets.map((a) => ({ name: a.name, note: a.data_class }))}
+              items={options.assets.map((a) => ({
+                name: a.id,
+                label: a.granted ? `${a.namespace}/${a.name}` : a.name,
+                note: `${a.data_class}${a.granted ? ', granted to this Namespace' : ''}`,
+              }))}
               chosen={form.data}
               onChange={(data) => set({ data })}
             />

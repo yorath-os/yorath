@@ -39,6 +39,15 @@ case "$gpu_count" in ''|*[!0-9]*) gpu_count=0 ;; esac
 model="${YORATH_NODE_MODEL:-$(get_local YORATH_NODE_MODEL)}"
 [ "$model" = "on" ] || model="off"
 
+if [ "${1:-}" = "--inventory" ]; then
+  # A join refused by the main node must leave the existing worker configuration alone.
+  exec python3 -c 'import json,sys
+count, name, vram, model = sys.argv[1:]
+print(json.dumps({"gpu_count": int(count), "gpu": name or None,
+                  "vram_gb": int(vram) if vram else None, "has_model": model == "on"}))' \
+    "$gpu_count" "$gpu_name" "$gpu_vram" "$model"
+fi
+
 # --- GPU: containers get the cards through nvidia-container-toolkit (same steps as install.sh) --------
 if [ "$gpu_count" -gt 0 ]; then
   if ! command -v nvidia-ctk >/dev/null 2>&1; then

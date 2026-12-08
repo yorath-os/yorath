@@ -10,7 +10,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, true
+from sqlalchemy import DateTime, ForeignKey, Index, String, text, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -65,10 +65,21 @@ class ServiceAccount(Principal):
     """Service account of an autonomous agent: no password and no department attributes."""
 
     __tablename__ = "service_accounts"
+    __table_args__ = (
+        Index(
+            "uq_service_accounts_agent", "agent_id", unique=True,
+            postgresql_where=text("deployment_id IS NULL"),
+        ),
+    )  # fmt: skip
 
     principal_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("principals.id"), primary_key=True)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.principal_id"))
-    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"), unique=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"))
+    # the account of one Deployment of an agent on an external runtime (decision 50): its calls
+    # by a Deployment key run on its behalf; NULL is the one account of an autonomous agent
+    deployment_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("deployments.id", ondelete="CASCADE"), unique=True
+    )
 
     owner: Mapped[User] = relationship(foreign_keys=[owner_user_id])
 
@@ -97,6 +108,7 @@ class ApiKey(UUIDPk, CreatedAt, Base):
     __table_args__ = (Index("ix_api_keys_user", "user_id"),)
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.principal_id"))
+    namespace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("namespaces.id"))
     name: Mapped[str] = mapped_column(String(100))
     prefix: Mapped[str] = mapped_column(String(32))
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)

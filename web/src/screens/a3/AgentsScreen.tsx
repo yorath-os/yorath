@@ -16,7 +16,7 @@ export type AgentStatus = 'running' | 'idle' | 'waiting' | 'pending-approval' | 
 
 const AGENT_STATUS: Record<AgentStatus, { label: string; tone: Tone }> = {
   running: { label: 'Running', tone: 'ok' },
-  idle: { label: 'Idle', tone: 'neutral' },
+  idle: { label: 'Idle', tone: 'ok' }, // ready to take a task: green, like a running one
   waiting: { label: 'Waiting for an event', tone: 'warn' },
   'pending-approval': { label: 'Awaiting approval', tone: 'warn' },
   error: { label: 'Error', tone: 'error' },

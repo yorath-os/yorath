@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from yorath.control.agents import connected
 from yorath.control.cluster import service as cluster
+from yorath.control.egress import gateway as egress_gateway
 from yorath.control.identity.deps import Db, JournalDep, Owner
 from yorath.control.journal.egress import ingest_lines, read_report
 from yorath.control.model import Node
@@ -161,7 +162,12 @@ NodeAuth = Annotated[Node, Depends(_node)]
 @node_router.get("/desired")
 async def node_desired(node: NodeAuth, db: Db, request: Request):
     store, manifest = _ctx(request)
-    return await connected.desired_state(db, store, manifest, node)
+    out = await connected.desired_state(db, store, manifest, node)
+    if node.role == "main":  # the first slice: the gateways of Namespaces run on the main node
+        out["namespace_gateways"] = await egress_gateway.desired(
+            db, request.app.state.secrets, request.app.state.settings.namespace_gateway_core_url
+        )
+    return out
 
 
 class EgressLines(connected.BaseModel):
@@ -179,5 +185,11 @@ async def node_egress(data: EgressLines, node: NodeAuth, db: Db, journal: Journa
 
 @node_router.post("/report", status_code=204)
 async def node_report(data: connected.NodeReport, node: NodeAuth, db: Db, journal: JournalDep):
-    await cluster.heartbeat(db, journal, node, data.hardware)
+    try:
+        await cluster.heartbeat(db, journal, node, data.hardware)
+    except cluster.ClusterError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
     await connected.apply_report(db, data, node)
+    if node.role == "main":
+        await egress_gateway.apply_reports(db, data.namespace_gateways)
+        await db.commit()

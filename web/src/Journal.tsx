@@ -7,6 +7,7 @@ import {
   fetchUsers,
   type EgressFlow,
   type ExecutionDetail,
+  type ExternalRun,
   type JournalEvent,
   type JournalFilters,
 } from './api'
@@ -35,10 +36,52 @@ function origin(e: JournalEvent) {
     .join(' → ')
 }
 
+// A run of an external workflow (decision 50): what it claimed, and each call with its decision
+function Run({ run }: { run: ExternalRun }) {
+  return (
+    <section aria-label="External run">
+      <h4 className="a3-section-label">External run {run.run ?? '(one call, no X-Yorath-Run)'}</h4>
+      <p>
+        {run.service_account}, key {run.deployment_key}
+        {run.source_address ? `, from ${run.source_address}` : ''}
+        {run.previous_execution_id ? `, continues ${run.previous_execution_id}` : ''}
+      </p>
+      {run.claimed && (
+        <p>
+          Claimed ({run.claimed_note}):{' '}
+          {Object.entries(run.claimed)
+            .map(([k, v]) => `${k} ${v}`)
+            .join(', ')}
+        </p>
+      )}
+      <ol aria-label="Steps" className="a3-plain-list">
+        {run.steps.map((s, i) => (
+          <li key={`${s.at}-${i}`}>
+            <b>{s.kind === 'llm' ? `model ${s.model}` : s.operation}</b> {s.decision}
+            {s.code ? ` (${s.code})` : ''}
+            {s.reason ? ` — ${s.reason}` : ''}
+            {s.connection ? `, connection ${s.connection}` : ''}
+            {s.sources.length ? `, source ${s.sources.join(', ')}` : ''}
+            {s.documents.length ? `, documents ${s.documents.join(', ')}` : ''}
+            {Object.entries(s.result_ids)
+              .map(([k, v]) => `, ${k} ${v}`)
+              .join('')}
+            {s.data_class ? `, class ${s.data_class}` : ''}
+            {s.withheld ? `, withheld ${s.withheld}` : ''}
+            {s.replayed ? ', replayed' : ''}
+            {s.result_state === 'unknown' ? ', result unknown' : ''}
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
+
 function Card({ detail, onClose }: { detail: ExecutionDetail; onClose: () => void }) {
   return (
     <Window variant="widget" title="Execution" headingLevel={3} onClose={onClose}>
       <div className="a3-detail">
+        {detail.run && <Run run={detail.run} />}
         <ol className="a3-plain-list">
           {detail.chain.map((c) => (
             <li key={c.id}>
@@ -147,8 +190,18 @@ function NetworkLog() {
 }
 
 // Audit journal (criterion 8). What happens to the work is in the task manager; here is who did what.
-export default function Journal({ executionId }: { executionId?: string }) {
+// An admin sees the chosen Namespace; the owner sees every Namespace and may filter by one.
+export default function Journal({
+  executionId,
+  owner,
+  namespaces,
+}: {
+  executionId?: string
+  owner: boolean
+  namespaces: string[]
+}) {
   const [tab, setTab] = useState<'all' | 'denied' | 'network'>('all')
+  const [namespace, setNamespace] = useState('')
   const [agent, setAgent] = useState('')
   const [user, setUser] = useState('')
   const [decision, setDecision] = useState('')
@@ -166,6 +219,7 @@ export default function Journal({ executionId }: { executionId?: string }) {
         user,
         decision: tab === 'denied' ? 'deny' : decision,
         before,
+        namespace: owner ? namespace : undefined,
         limit: PAGE,
       }
       try {
@@ -178,17 +232,18 @@ export default function Journal({ executionId }: { executionId?: string }) {
         setError(e instanceof Error ? e.message : String(e))
       }
     },
-    [agent, user, decision, tab],
+    [agent, user, decision, tab, namespace, owner],
   )
 
   useEffect(() => {
+    if (!owner) return // agents and users of the installation are the owner's lists
     const init = async () => {
       const [a, u] = await Promise.all([fetchAgents(), fetchUsers()])
       setAgents(a.body.map((x) => x.name))
       setUsers(u.body)
     }
     void init()
-  }, [])
+  }, [owner])
 
   useEffect(() => {
     const refresh = async () => {
@@ -220,37 +275,54 @@ export default function Journal({ executionId }: { executionId?: string }) {
               options={[
                 { value: 'all', label: 'All events' },
                 { value: 'denied', label: 'Denials' },
-                { value: 'network', label: 'Network' },
+                ...(owner ? [{ value: 'network' as const, label: 'Network' }] : []),
               ]}
               value={tab}
               onChange={setTab}
             />
             {tab !== 'network' && (
               <div className="a3-window__filters">
-                <select
-                  className="a3-input"
-                  aria-label="Agent"
-                  value={agent}
-                  onChange={(e) => setAgent(e.target.value)}
-                >
-                  <option value="">all agents</option>
-                  {agents.map((a) => (
-                    <option key={a}>{a}</option>
-                  ))}
-                </select>
-                <select
-                  className="a3-input"
-                  aria-label="User"
-                  value={user}
-                  onChange={(e) => setUser(e.target.value)}
-                >
-                  <option value="">all users</option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.display_name}
-                    </option>
-                  ))}
-                </select>
+                {owner && (
+                  <select
+                    className="a3-input"
+                    aria-label="Namespace"
+                    value={namespace}
+                    onChange={(e) => setNamespace(e.target.value)}
+                  >
+                    <option value="">all Namespaces</option>
+                    {namespaces.map((n) => (
+                      <option key={n}>{n}</option>
+                    ))}
+                  </select>
+                )}
+                {owner && (
+                  <select
+                    className="a3-input"
+                    aria-label="Agent"
+                    value={agent}
+                    onChange={(e) => setAgent(e.target.value)}
+                  >
+                    <option value="">all agents</option>
+                    {agents.map((a) => (
+                      <option key={a}>{a}</option>
+                    ))}
+                  </select>
+                )}
+                {owner && (
+                  <select
+                    className="a3-input"
+                    aria-label="User"
+                    value={user}
+                    onChange={(e) => setUser(e.target.value)}
+                  >
+                    <option value="">all users</option>
+                    {users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.display_name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 {tab === 'all' && (
                   <select
                     className="a3-input"
@@ -306,6 +378,16 @@ export default function Journal({ executionId }: { executionId?: string }) {
                       <span className="a3-mono a3-text-xs">{e.event_type}</span>
                     ),
                 },
+                ...(owner
+                  ? [
+                      {
+                        id: 'namespace',
+                        header: 'Namespace',
+                        weight: 1,
+                        render: (e: JournalEvent) => e.namespace,
+                      },
+                    ]
+                  : []),
                 { id: 'chain', header: 'Chain', weight: 4, render: (e) => origin(e) },
                 { id: 'reason', header: 'Reason', weight: 2, render: (e) => e.reason ?? '—' },
               ]}

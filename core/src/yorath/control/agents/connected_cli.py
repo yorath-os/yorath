@@ -125,7 +125,7 @@ async def run(a: argparse.Namespace) -> int:
                 print(f"{name}: restarting; it answers again within a minute: yorath agent list")
             elif a.agent_cmd == "model":
                 chosen = None if a.model in ("default", "local/default") else a.model
-                await model_choice.set_agent_model(db, journal, manifest, owner.id, name, chosen)
+                await model_choice.set_agent_model(db, manifest, owner.id, name, chosen)
                 print(f"{name}: model {chosen or 'local/default'}; new requests go to it")
             elif a.agent_cmd == "internet":
                 on = a.state == "on"

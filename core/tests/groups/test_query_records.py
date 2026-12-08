@@ -10,7 +10,14 @@ from tests.fixtures.corpus import AGENTS_DIR, OWNER
 from tests.fixtures.world import ask, event, register_model
 from yorath.control.agents.loader import sync_agents_dir
 from yorath.control.journal import AuditEvent, AuditEventType
-from yorath.control.model import DataClass, DataRecord, ExecutionTrigger, ModelProvider, User
+from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
+    DataClass,
+    DataRecord,
+    ExecutionTrigger,
+    ModelProvider,
+    User,
+)
 from yorath.enforcement.gateway import GatewayDenied, load_agent, open_context
 from yorath.runtime.llm import ChatMessage, ChatRequest, collect
 
@@ -38,6 +45,11 @@ async def hr(make_app, session):
     api = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
     await api.post("/auth/setup", json=OWNER)
     await sync_agents_dir(session, AGENTS_DIR)
+    # the model slot of the built-in Deployments: without it document-assistant stays a draft
+    await register_model(
+        session, "local/default", ModelProvider.OLLAMA, "fake-chat", list(DataClass),
+        is_default=True,
+    )  # fmt: skip
     r = await api.post(
         "/data/assets",
         json={"name": "hr-vacations", "data_class": "confidential", "kind": "records"},
@@ -57,9 +69,12 @@ async def hr(make_app, session):
 
 async def as_user(app, session, login: str, agent_name: str = "document-assistant"):
     user = await session.scalar(select(User).where(User.login == login))
-    agent, rev, card, body = await load_agent(session, agent_name, AGENTS_DIR)
+    agent, rev, card, body, deployment = await load_agent(
+        session, agent_name, AGENTS_DIR, DEFAULT_NAMESPACE_ID
+    )
     ctx = await open_context(
         session, app.state.journal, agent=agent, revision=rev, card=card, body=body,
+        deployment=deployment,
         actor=user, effective_principal=user, trigger=ExecutionTrigger.USER_MESSAGE,
     )  # fmt: skip
     app.state.contexts.add(ctx)
@@ -152,12 +167,23 @@ async def test_reading_row_raises_class_and_blocks_external_tools(hr, session):
 
 @pytest.mark.covers("INV-REC-5")
 async def test_agent_without_asset_gets_nothing(hr, session):
-    app, _, _ = hr
+    app, api, _ = hr
     ctx = await as_user(app, session, "hradmin")
     assert (await query(app, session, ctx, name="Miller")).meta["hits"] == 2  # anchor
-    ctx.card = ctx.card.model_copy(update={"data": ["team-docs"]})
+    # the owner unbinds the table from the records slot of the Deployment in default
+    deployment = next(
+        a["deployment"] for a in (await api.get("/agents")).json()
+        if a["name"] == "document-assistant"
+    )  # fmt: skip
+    assert deployment["bindings"]["records"] == ["hr-vacations"]
+    r = await api.put(
+        f"/deployments/{deployment['id']}/bindings", json={"bindings": {"records": []}}
+    )
+    assert r.status_code == 200 and "records" not in r.json()["bindings"]
+    ctx = await as_user(app, session, "hradmin")
     result = await query(app, session, ctx, name="Miller")
-    assert result.meta["hits"] == 0 and "Miller" not in result.content
+    assert (result.is_error, result.meta["code"]) == (True, "slot_not_bound")
+    assert "Miller" not in result.content
 
 
 async def test_csv_upload_validates_and_replaces(hr, session):
@@ -222,17 +248,24 @@ async def test_denied_row_never_reaches_model_through_chat(hr, session, backends
 
 @pytest.mark.covers("INV-REC-3")
 async def test_external_model_is_blocked_after_reading_row(hr, session, backends):
-    app, _, _ = hr
+    app, api, _ = hr
+    # a second model of the binding that allows only public data; the default stays local/default
     await register_model(
-        session,
-        "local/default",
-        ModelProvider.OLLAMA,
-        "fake-chat",
-        [DataClass.PUBLIC],
-        is_default=True,
+        session, "local/public", ModelProvider.OLLAMA, "fake-public", [DataClass.PUBLIC]
     )
+    deployment = next(
+        a["deployment"] for a in (await api.get("/agents")).json()
+        if a["name"] == "document-assistant"
+    )  # fmt: skip
+    r = await api.put(
+        f"/deployments/{deployment['id']}/bindings",
+        json={"bindings": {"model": ["local/default", "local/public"]}},
+    )
+    assert r.status_code == 200 and r.json()["status"] == "active"
     ctx = await as_user(app, session, "miller")
-    request = ChatRequest(messages=[ChatMessage(role="user", content="question")])
+    request = ChatRequest(
+        model="local/public", messages=[ChatMessage(role="user", content="question")]
+    )
     await collect(
         app.state.model_gateway.chat(ctx, session, request)
     )  # anchor: the model is available

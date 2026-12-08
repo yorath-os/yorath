@@ -6,8 +6,8 @@ description: "Turn on web search, and route the core's outbound requests through
 The `research-agent` agent searches the web through the Tavily service.
 
 1. Key: [app.tavily.com](https://app.tavily.com) → API Keys (the free tier is enough to try it).
-2. Enter it on the wizard's "External services" step and agree that search query text is sent to
-   Tavily.
+2. Enter it on the wizard's "External services" step or in **System → Configuration** and agree
+   that search query text is sent to Tavily. The owner can replace the key in Configuration after setup.
 3. Check: in Chat, pick `research-agent` and ask "What is the latest version of Python?" — the answer
    has `[1]`, `[2]` links, and the Journal shows a `web_search` call.
 

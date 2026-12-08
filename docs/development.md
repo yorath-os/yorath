@@ -15,7 +15,7 @@ make down        # stop; make down-v also removes the data
 
 `make up-dev` starts the core with reload from source and the vite dev server. `make test`, `make lint`, `make check-manifest` are the same as in CI.
 
-Core integration tests (model, journal, migrations) run against a live Postgres: set `YORATH_DATABASE_URL` (for example, `postgresql+asyncpg://yorath:yorath@127.0.0.1:5432/yorath` with the Compose `db` running), the suite fails without a database, it never skips; the tests create and use a separate `<db>_test` database on the same server.
+Core integration tests (model, journal, migrations) run against a live Postgres: set `YORATH_DATABASE_URL` (for example, `postgresql+asyncpg://yorath:yorath@127.0.0.1:5432/yorath` with the Compose `db` running), the suite fails without a database, it never skips; the tests create and use a separate `<db>_test` database on the same server. The tests of the Namespace gateway start a real one: mitmproxy in its own environment through `uv` (the first run downloads it), and for the acceptance of the gateway a container of the image `yorath-ns-gateway`, so Docker must run and `make build` must have built that image.
 
 `make test` runs the core unit tests, the core suite on a live Postgres and the web tests; `make lint` runs ruff, mypy, eslint and `tsc`.
 

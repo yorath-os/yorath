@@ -57,7 +57,8 @@ Rules:
 
 - The protocol is stateless: the client sends the conversation history itself in `messages`. The last
   message must be from `user`, otherwise 400. The client's `system` and `tool` messages and its `tools`
-  field don't reach the prompt: instructions and tools come from the agent's card, and so does the model.
+  field don't reach the prompt: instructions come from the agent's file, tools and the model from its
+  Deployment in the key's Namespace.
 - Every call is an execution of the agent with the `api` trigger on behalf of the key owner: tools, PDP
   checks, data class, outcome — the same as in chat. Unlike `model-api`, this is an agent, and its trace
   is written like an agent's in chat. No conversation is created in the panel.

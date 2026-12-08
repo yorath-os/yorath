@@ -34,6 +34,10 @@ export const clockTime = (iso: string) =>
 
 export const dateTime = (iso: string) => new Date(iso).toLocaleString('en-US')
 
+/** A counter of a menu item or a tab: numbers above 99 are shown as "99+". */
+export const countLabel = (count: number | string) =>
+  typeof count === 'number' && count > 99 ? '99+' : String(count)
+
 /** English form by count: plural(3, ['agent', 'agents']). */
 export function plural(n: number, [one, many]: [string, string]) {
   return n === 1 ? one : many

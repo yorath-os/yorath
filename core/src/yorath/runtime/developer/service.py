@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yorath import PRODUCT_NAME
 from yorath.control.journal import AuditEventType, ControlLevel, Decision, Journal, SpanKind
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     DataClass,
     ExecutionStatus,
     ExecutionTrigger,
@@ -145,6 +146,7 @@ async def _record_event(deps: DeveloperDeps, ctx: ExecutionContext, event: Runti
         ctx.execution_id,
         event.kind,
         SpanKind.RUNTIME,
+        namespace_id=ctx.namespace_id,
         attempt_id=ctx.attempt.id,
         agent_id=ctx.agent.id,
         attributes=data,
@@ -231,7 +233,7 @@ async def _sandbox_run(
         execution_id=str(ctx.execution_id),
         instructions=ctx.body,
         task=f"{issue.title}\n\n{issue.body}",
-        model=ctx.card.model,
+        model=ctx.bindings.default_model or "",
         gateway_url=deps.gateway_url,
         execution_token=execution_token,
         workspace=run_dir / "ws",
@@ -271,13 +273,20 @@ async def _sandbox_run(
 
 
 async def _open(deps: DeveloperDeps, db: AsyncSession) -> ExecutionContext:
-    agent, rev, card, body = await load_agent(db, AGENT_NAME, deps.agents_dir)
-    account = await db.scalar(select(ServiceAccount).where(ServiceAccount.agent_id == agent.id))
+    # an issue event of the installation's GitHub App: the Deployment in ``default``
+    agent, rev, card, body, deployment = await load_agent(
+        db, AGENT_NAME, deps.agents_dir, DEFAULT_NAMESPACE_ID
+    )
+    account = await db.scalar(
+        select(ServiceAccount).where(
+            ServiceAccount.agent_id == agent.id, ServiceAccount.deployment_id.is_(None)
+        )
+    )
     if account is None:
         raise GatewayError("agent_not_found", "the agent has no service account")
     ctx = await open_context(
-        db, deps.journal, agent=agent, revision=rev, card=card, body=body, actor=account,
-        effective_principal=account, trigger=ExecutionTrigger.EVENT,
+        db, deps.journal, agent=agent, revision=rev, card=card, body=body, deployment=deployment,
+        actor=account, effective_principal=account, trigger=ExecutionTrigger.EVENT,
         control_level=ControlLevel.SANDBOX,
     )  # fmt: skip
     ctx.max_data_class_seen = DataClass.INTERNAL  # repository code is not classified

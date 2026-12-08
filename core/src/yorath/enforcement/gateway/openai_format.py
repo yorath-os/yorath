@@ -19,7 +19,7 @@ from yorath.runtime.llm.types import new_call_id
 class CompletionIn(BaseModel):
     """The subset of OpenAI Chat Completions the Gateway accepts."""
 
-    model: str
+    model: str = ""  # empty: the first model of the binding (a Deployment key, decision 50)
     messages: list[dict[str, Any]] = Field(min_length=1)
     tools: list[dict[str, Any]] = []
     stream: bool = False

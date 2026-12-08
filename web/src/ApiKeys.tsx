@@ -12,6 +12,8 @@ import {
 } from './api'
 import { dateTime } from './format'
 import { Button } from './ui/Controls'
+import { CopyBlock } from './ui/CopyBlock'
+export { CopyBlock }
 import { DataTable } from './ui/DataTable'
 import { Field } from './ui/Forms'
 import { StatusBadge } from './ui/Indicators'
@@ -31,37 +33,12 @@ const plainHttp = () =>
 // Codex CLI: the provider in ~/.codex/config.toml, the profile in a separate file (Codex 0.134+)
 const codexProvider = () =>
   `[model_providers.yorath]\nname = "${PRODUCT}"\nbase_url = "${endpointUrl()}"\nenv_key = "YORATH_API_KEY"\nwire_api = "responses"`
-const codexProfile = (window: number) =>
-  `model_provider = "yorath"\nmodel = "local/default"\nmodel_context_window = ${window}`
+const codexProfile = (model: string, contextWindow: number) =>
+  `model_provider = "yorath"\nmodel = "${model}"\nmodel_context_window = ${contextWindow}`
 
 // A command or value the user copies as is: a dark block with its own Copy button
-export function CopyBlock({ label, text, where }: { label: string; text: string; where?: string }) {
-  const [done, setDone] = useState(false)
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setDone(true)
-    } catch {
-      setDone(false)
-    }
-  }
-  return (
-    <div className="a3-stack">
-      {where && <p className="a3-text-xs">{where}</p>}
-      <pre className="a3-code" aria-label={label}>
-        {text}
-      </pre>
-      <div>
-        <Button size="sm" onClick={() => void copy()} aria-label={`Copy: ${label}`}>
-          {done ? 'Copied' : 'Copy'}
-        </Button>
-      </div>
-    </div>
-  )
-}
-
 // Which models a key may call (change field-fixes-0-7): every chat model, or the ones ticked
-function ModelsPicker({
+export function ModelsPicker({
   legend,
   catalog,
   value,
@@ -114,9 +91,20 @@ export default function ApiKeys({ owner }: { owner: boolean }) {
   const [editing, setEditing] = useState<{ key: ApiKey; models: string[] | null } | null>(null)
   const [state, setState] = useState<ScreenState>({ kind: 'loading' })
   const [created, setCreated] = useState<ApiKeyCreated | null>(null)
-  const [copied, setCopied] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const ca = useOwnCa()
+  const permissions = (keys.find((key) => key.id === created?.id) ?? created)?.models
+  const available = catalog.filter(
+    (model) =>
+      !permissions ||
+      permissions.includes(model.name) ||
+      (permissions.includes('local/*') && !model.external),
+  )
+  const exampleModel =
+    available.find((model) => model.name === 'local/default') ??
+    available.find((model) => !model.external) ??
+    available[0]
+  const exampleName = exampleModel?.name ?? permissions?.find((name) => name !== 'local/*') ?? 'local/default'
 
   const reload = useCallback(async () => {
     try {
@@ -155,21 +143,11 @@ export default function ApiKeys({ owner }: { owner: boolean }) {
       return
     }
     setError(null)
-    setCopied(false)
     setCreated(r.body)
     form.reset()
     setNewModels(null)
     setAccess('')
     await reload()
-  }
-
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-    } catch {
-      setError('The browser didn’t allow copying: select the key and copy it manually.')
-    }
   }
 
   const saveModels = async () => {
@@ -257,25 +235,15 @@ export default function ApiKeys({ owner }: { owner: boolean }) {
                     The key is shown once. Save it now and don’t share it in chats or emails: if it ends up in
                     a conversation, revoke it and create a new one.
                   </Notice>
-                  <Field label="Key">
-                    {({ id }) => (
-                      <input
-                        id={id}
-                        className="a3-input a3-mono"
-                        readOnly
-                        value={created.key}
-                        onFocus={(e) => e.currentTarget.select()}
-                      />
+                  <CopyBlock label="Key" text={created.key} />
+                  <CopyBlock
+                    label="Request example"
+                    text={curlExample(
+                      created.key,
+                      ca,
+                      created.agent ? `agent/${created.agent}` : exampleName,
                     )}
-                  </Field>
-                  <div>
-                    <Button variant="primary" onClick={() => void copy(created.key)}>
-                      {copied ? 'Copied' : 'Copy key'}
-                    </Button>
-                  </div>
-                  <pre className="a3-mono a3-text-xs" aria-label="Request example">
-                    {curlExample(created.key, ca, created.agent)}
-                  </pre>
+                  />
                   {created.agent && (
                     <p>
                       The key calls only the agent <span className="a3-mono">{created.agent}</span>: its
@@ -289,18 +257,18 @@ export default function ApiKeys({ owner }: { owner: boolean }) {
                       <p>
                         In <span className="a3-mono">~/.codex/config.toml</span>:
                       </p>
-                      <pre className="a3-mono a3-text-xs" aria-label="Codex provider">
-                        {codexProvider()}
-                      </pre>
+                      <CopyBlock label="Codex provider" text={codexProvider()} />
                       <p>
                         In a separate file <span className="a3-mono">~/.codex/yorath.config.toml</span>:
                       </p>
-                      <pre className="a3-mono a3-text-xs" aria-label="Codex profile">
-                        {codexProfile(32768)}
-                      </pre>
+                      <CopyBlock
+                        label="Codex profile"
+                        text={codexProfile(exampleName, exampleModel?.context_length ?? 32768)}
+                      />
                       <p>
-                        Run: <span className="a3-mono">YORATH_API_KEY=… codex --profile yorath</span>. Codex
-                        works with a local model only on a server with a GPU.
+                        Run: <span className="a3-mono">YORATH_API_KEY=… codex --profile yorath</span>.
+                        {exampleName.startsWith('local/') &&
+                          ' Codex works with a local model only on a server with a GPU.'}
                       </p>
                     </details>
                   )}

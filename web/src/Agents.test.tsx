@@ -4,6 +4,12 @@ import { describe, expect, it, vi } from 'vitest'
 import Agents from './Agents'
 import { stubApi } from '../test/stub-api'
 
+const REQUIRES = {
+  docs: { kind: 'data', operations: ['search', 'read'], max_class: 'confidential', optional: true },
+  records: { kind: 'data', operations: ['query'], max_class: 'confidential', optional: true },
+  model: { kind: 'model', operations: [], max_class: 'confidential', optional: false },
+  research: { kind: 'agent', operations: [], max_class: null, optional: true },
+}
 const AGENT = {
   id: 'a1',
   name: 'document-assistant',
@@ -22,20 +28,28 @@ const AGENT = {
     path: 'document-assistant.md',
     content_sha256: 'x',
     created_at: '',
-    card: {
-      model: 'local/default',
-      models: ['local/default', 'openrouter/default'],
-      tools: [
-        { name: 'search_docs', targets: [] },
-        { name: 'ask_agent', targets: ['research-agent'] },
-      ],
-      data: ['team-docs', 'hr-vacations'],
-      max_data_class: 'confidential',
-      triggers: ['chat'],
-    },
+    card: { requires: REQUIRES, triggers: ['chat'] },
   },
   executions: { total: 2, by_status: { succeeded: 1, failed: 1 }, last_at: '2026-11-05T01:00:00Z' },
   cost_usd: '0.5',
+  deployment: {
+    id: 'd1',
+    namespace: 'default',
+    agent: 'document-assistant',
+    status: 'active',
+    revision_policy: 'latest',
+    revision_no: 3,
+    latest_revision_no: 3,
+    requires: REQUIRES,
+    bindings: {
+      docs: ['team-docs'],
+      records: ['hr-vacations'],
+      model: ['local/default', 'openrouter/default'],
+      research: ['research-agent'],
+    },
+    problems: [] as { slot: string; code: string; detail: string }[],
+    customized: false,
+  },
 }
 const OFF = { ...AGENT, id: 'a2', name: 'research-agent', display_name: 'Research Agent', enabled: false }
 const RUN = {
@@ -56,11 +70,6 @@ const RUN = {
   outcome: null,
 }
 
-const CATALOG = [
-  { name: 'local/default', context_length: 4096, external: false },
-  { name: 'openrouter/default', context_length: 131072, external: true },
-]
-
 const SOURCE = {
   name: 'document-assistant',
   path: 'document-assistant.md',
@@ -73,11 +82,38 @@ const OPTIONS = {
     { name: 'search_docs', description: 'Document search' },
     { name: 'web_search', description: 'Web search' },
   ],
-  assets: [{ name: 'team-docs', data_class: 'internal', kind: 'documents' }],
+  assets: [
+    {
+      id: 's1',
+      name: 'team-docs',
+      data_class: 'internal',
+      kind: 'documents',
+      namespace: 'default',
+      granted: false,
+    },
+    {
+      id: 's2',
+      name: 'hr-vacations',
+      data_class: 'confidential',
+      kind: 'records',
+      namespace: 'default',
+      granted: false,
+    },
+    {
+      id: 's3',
+      name: 'regulations',
+      data_class: 'internal',
+      kind: 'documents',
+      namespace: 'shared',
+      granted: true,
+    },
+  ],
   models: [
     { name: 'local/default', model_id: 'qwen3.5:4b', external: false },
     { name: 'openrouter/default', model_id: 'openai/x', external: true },
   ],
+  operations: [],
+  connections: [],
 }
 
 describe('Own agent', () => {
@@ -108,10 +144,11 @@ describe('Own agent', () => {
     await userEvent.type(screen.getByLabelText('Name'), 'faq-helper')
     await userEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(onSelect).toHaveBeenCalledWith('faq-helper'))
+    // the sources and models its Deployment binds here; no ask_agent
     expect(api.bodyOf('POST /api/agents')).toMatchObject({
       name: 'faq-helper',
       instructions: 'You are an assistant.',
-      data: ['team-docs'],
+      data: ['s1'], // hr-vacations needs query_records, which the options here do not offer
       tools: ['search_docs'],
       models: ['local/default', 'openrouter/default'],
     })
@@ -186,8 +223,9 @@ describe('Agents', () => {
     render(<Agents onSelect={vi.fn()} />)
     const list = await screen.findByRole('list', { name: 'Installed agents' })
     expect(within(list).getAllByText('native · delegated · control: tool')).toHaveLength(2)
-    expect(within(list).getByText('Idle')).toBeInTheDocument()
-    expect(within(list).getByText('Disabled')).toBeInTheDocument()
+    // an idle agent is ready for a task and is green; a disabled one stays grey
+    expect(within(list).getByText('Idle')).toHaveClass('a3-status--ok')
+    expect(within(list).getByText('Disabled')).toHaveClass('a3-status--neutral')
     expect(screen.getByRole('button', { name: 'Create agent' })).toBeInTheDocument()
   })
 
@@ -241,17 +279,20 @@ describe('Agents', () => {
     expect(await screen.findByText(`Agent openclaw can't be connected: ${reason}`)).toBeInTheDocument()
   })
 
-  it('the card shows permissions and recent executions', async () => {
+  it('the card shows the slots bound in the Namespace and recent executions', async () => {
     const api = stubApi({
       'GET /api/cluster/outside-agents': { nodes: [] },
       'GET /api/agents': [AGENT],
       'GET /api/agents/document-assistant/executions?limit=20': [RUN],
       'GET /api/agents/document-assistant/source': SOURCE,
-      'GET /api/api-keys/models': CATALOG,
     })
     render(<Agents selected="document-assistant" onSelect={vi.fn()} />)
-    expect(await screen.findByText('search_docs, ask_agent → research-agent')).toBeInTheDocument()
-    expect(screen.getByText('team-docs, hr-vacations')).toBeInTheDocument()
+    const deployment = within(await screen.findByRole('region', { name: 'Deployment' }))
+    expect(screen.getByText('native · delegated · control: tool')).toBeInTheDocument()
+    expect(deployment.getByText('Active')).toBeInTheDocument()
+    expect(deployment.getByText('local/default, openrouter/default')).toBeInTheDocument()
+    expect(deployment.getByText('team-docs')).toBeInTheDocument()
+    expect(deployment.getByText('data · search, read · ceiling confidential · optional')).toBeInTheDocument()
     expect(screen.getByText('2 (succeeded 1, failed 1)')).toBeInTheDocument()
     expect(await screen.findByText('error')).toBeInTheDocument()
     expect(screen.getByText('qwen3.5:4b')).toBeInTheDocument()
@@ -272,49 +313,86 @@ describe('Agents', () => {
   })
 })
 
-describe('The agent’s model', () => {
-  it('is chosen on the card and saved for the agent', async () => {
-    let chosen: string | null = null
+describe('The Deployment of the agent', () => {
+  const base = {
+    'GET /api/cluster/outside-agents': { nodes: [] },
+    'GET /api/agents/document-assistant/executions?limit=20': [],
+    'GET /api/agents/document-assistant/source': SOURCE,
+  }
+
+  it('a degraded Deployment shows the slot, the code and the text, and the bindings can be changed', async () => {
+    const problem = {
+      slot: 'records',
+      code: 'operation_not_granted',
+      detail: 'the grant of source hr-vacations to this Namespace was revoked (slot needs query)',
+    }
+    const degraded = {
+      ...AGENT,
+      deployment: { ...AGENT.deployment, status: 'degraded', problems: [problem] },
+    }
     const api = stubApi({
-      'GET /api/cluster/outside-agents': { nodes: [] },
-      'GET /api/agents': () => ({ status: 200, body: [{ ...AGENT, model: chosen }] }),
-      'GET /api/agents/document-assistant/executions?limit=20': [],
-      'GET /api/agents/document-assistant/source': SOURCE,
-      'GET /api/api-keys/models': CATALOG,
-      'PUT /api/agents/document-assistant/model': (body: unknown) => {
-        chosen = (body as { model: string | null }).model
-        return { status: 200, body: { ...AGENT, model: chosen } }
-      },
+      ...base,
+      'GET /api/agents': [degraded],
+      'GET /api/agents/options': OPTIONS,
+      'PUT /api/deployments/d1/bindings': (body: unknown) => ({
+        status: 200,
+        body: { ...AGENT.deployment, bindings: (body as { bindings: object }).bindings, problems: [] },
+      }),
     })
     render(<Agents selected="document-assistant" onSelect={vi.fn()} />)
-    const select = await screen.findByRole('combobox', { name: 'Model' })
-    expect(select).toHaveValue('')
-    expect(await screen.findByRole('option', { name: /openrouter\/default.*external/ })).toBeInTheDocument()
-    await waitFor(() =>
-      userEvent.selectOptions(screen.getByRole('combobox', { name: 'Model' }), 'openrouter/default'),
+    const problems = await screen.findByRole('list', { name: 'Check problems' })
+    expect(within(problems).getByText(/operation_not_granted/)).toHaveTextContent(
+      'slot records: operation_not_granted — the grant of source hr-vacations to this Namespace was revoked (slot needs query)',
     )
-    await userEvent.click(screen.getByRole('button', { name: 'Save model' }))
-    expect(api.bodyOf('PUT /api/agents/document-assistant/model')).toEqual({ model: 'openrouter/default' })
-    expect(await screen.findByText('New requests go to openrouter/default.')).toBeInTheDocument()
+    expect(screen.getByText('Needs attention')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Change bindings' }))
+    const records = await screen.findByRole('group', { name: /Slot records/ })
+    await userEvent.click(within(records).getByRole('checkbox', { name: /hr-vacations/ }))
+    const docs = screen.getByRole('group', { name: /Slot docs/ })
+    // a granted source is offered by its Namespace and bound by id
+    await userEvent.click(within(docs).getByRole('checkbox', { name: /shared\/regulations/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save and check' }))
+    expect(await screen.findByText('Check passed: the Deployment is active.')).toBeInTheDocument()
+    expect(api.bodyOf('PUT /api/deployments/d1/bindings')).toEqual({
+      bindings: {
+        docs: ['team-docs', 's3'],
+        records: [],
+        model: ['local/default', 'openrouter/default'],
+        research: [],
+      },
+    })
   })
 
-  it('a refusal from the core is shown with its reason', async () => {
-    stubApi({
-      'GET /api/cluster/outside-agents': { nodes: [] },
-      'GET /api/agents': [AGENT],
-      'GET /api/agents/document-assistant/executions?limit=20': [],
-      'GET /api/agents/document-assistant/source': SOURCE,
-      'GET /api/api-keys/models': CATALOG,
-      'PUT /api/agents/document-assistant/model': {
-        status: 409,
-        body: { detail: { code: 'context_too_small', message: 'needs 65,536, the model has 4,096' } },
+  it('an agent not deployed here is deployed from the card and the check report names what is missing', async () => {
+    const away = { ...AGENT, deployment: null }
+    const problems = [{ slot: 'model', code: 'slot_unbound', detail: 'slot model is not bound' }]
+    const api = stubApi({
+      ...base,
+      'GET /api/agents': [away],
+      'GET /api/agents/options': OPTIONS,
+      'POST /api/deployments': {
+        status: 201,
+        body: { ...AGENT.deployment, id: 'd9', status: 'draft', bindings: {} },
+      },
+      'POST /api/deployments/d9/activate': {
+        status: 422,
+        body: { detail: { code: 'check_failed', message: 'slot model: slot_unbound', problems } },
       },
     })
     render(<Agents selected="document-assistant" onSelect={vi.fn()} />)
-    const select = await screen.findByRole('combobox', { name: 'Model' })
-    await within(select).findByRole('option', { name: /openrouter\/default/ })
-    await userEvent.selectOptions(select, 'openrouter/default')
-    await userEvent.click(screen.getByRole('button', { name: 'Save model' }))
-    expect(await screen.findByText(/needs 65,536, the model has 4,096/)).toBeInTheDocument()
+    expect(await screen.findByText(/Not deployed in this Namespace/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Deploy here' }))
+    const docs = await screen.findByRole('group', { name: /Slot docs/ })
+    await userEvent.click(within(docs).getByRole('checkbox', { name: /team-docs/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save and check' }))
+    const report = within(await screen.findByRole('region', { name: 'Check report' }))
+    expect(report.getByText(/slot_unbound/)).toHaveTextContent(
+      'slot model: slot_unbound — slot model is not bound',
+    )
+    expect(api.bodyOf('POST /api/deployments')).toEqual({
+      agent: 'document-assistant',
+      bindings: { docs: ['team-docs'], records: [], model: [], research: [] },
+    })
+    api.assertAllAnswered()
   })
 })

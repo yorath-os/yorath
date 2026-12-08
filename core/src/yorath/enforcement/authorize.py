@@ -16,6 +16,7 @@ async def enforce(
     request: AuthzRequest,
     entities: list[dict[str, Any]],
     *,
+    namespace_id: uuid.UUID,
     execution_id: uuid.UUID | None = None,
     actor_principal_id: uuid.UUID | None = None,
     effective_principal_id: uuid.UUID | None = None,
@@ -29,11 +30,15 @@ async def enforce(
     runtime_type: str | None = None,
     parent_execution_id: uuid.UUID | None = None,
 ) -> Decision:
+    ensure = getattr(pdp, "ensure", None)
+    if ensure is not None:  # a Namespace made by another process since this one started
+        await ensure(request.namespace_id)
     decision = pdp.authorize(request, entities)
     if not decision.allowed and journal is not None:
         await journal.audit(
             AuditEventType.POLICY_DENIED,
             execution_id=execution_id,
+            namespace_id=namespace_id,
             actor_principal_id=actor_principal_id,
             effective_principal_id=effective_principal_id,
             agent_id=agent_id,

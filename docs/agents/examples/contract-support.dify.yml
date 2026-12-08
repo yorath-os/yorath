@@ -1,0 +1,163 @@
+# Dify workflow for the contract-support agent: read the ticket thread, search the contracts, ask
+# the model, save the answer as an internal note. Every step is a call to Yorath with the
+# Deployment key: Yorath decides the Namespace, the contracts, the queue and the model.
+#
+# Imported and run in Dify 1.20.0 (Dify reports the DSL version as older than its own and imports
+# it). The model node expects Yorath added as an "OpenAI-API-compatible" model provider in Dify
+# with the Deployment key and the base URL https://<yorath>/v1. Set the environment variables
+# YORATH_URL and YORATH_KEY (secret) of the app before the first run.
+app:
+  name: contract-support
+  mode: workflow
+  description: Draft an internal answer to a support ticket from the customer's contract
+kind: app
+version: 0.3.0
+workflow:
+  environment_variables:
+    - name: YORATH_URL
+      value_type: string
+      value: https://yorath.example
+    - name: YORATH_KEY
+      value_type: secret
+      value: ""
+  graph:
+    nodes:
+      - id: start
+        data:
+          type: start
+          title: Ticket
+          variables:
+            - variable: ticket_id
+              label: Zammad ticket id
+              type: number
+              required: true
+      - id: read_thread
+        data:
+          type: http-request
+          title: Read the thread
+          method: post
+          authorization: {type: no-auth, config: null}
+          params: ""
+          url: "{{#env.YORATH_URL#}}/api/v1/slots/conversation/read_thread"
+          headers: "Authorization:Bearer {{#env.YORATH_KEY#}}\nX-Yorath-Run:{{#sys.workflow_run_id#}}\nContent-Type:application/json"
+          body:
+            type: json
+            data:
+              - type: text
+                value: '{"ticket_id": {{#start.ticket_id#}}}'
+      - id: question
+        data:
+          type: code
+          title: Take the question
+          code_language: python3
+          code: |
+            import json
+
+            def main(body: str) -> dict:
+                articles = json.loads(body)["result"]["structured"]["articles"]
+                question = articles[0]["body"]
+                return {"question": question, "query_json": json.dumps(question)}
+          variables:
+            - variable: body
+              value_selector: [read_thread, body]
+          outputs:
+            question: {type: string}
+            query_json: {type: string}
+      - id: search
+        data:
+          type: http-request
+          title: Search the contracts
+          method: post
+          authorization: {type: no-auth, config: null}
+          params: ""
+          url: "{{#env.YORATH_URL#}}/api/v1/slots/contracts/search"
+          headers: "Authorization:Bearer {{#env.YORATH_KEY#}}\nX-Yorath-Run:{{#sys.workflow_run_id#}}\nContent-Type:application/json"
+          body:
+            type: json
+            data:
+              - type: text
+                value: '{"query": {{#question.query_json#}}}'
+      - id: passages
+        data:
+          type: code
+          title: Passages and source
+          code_language: python3
+          code: |
+            import json
+
+            def main(body: str) -> dict:
+                result = json.loads(body)["result"]
+                source = result["citations"][0]
+                return {
+                    "passages": result["content"],
+                    "source": f"{source['filename']} (document {source['document_id']})",
+                }
+          variables:
+            - variable: body
+              value_selector: [search, body]
+          outputs:
+            passages: {type: string}
+            source: {type: string}
+      - id: answer
+        data:
+          type: llm
+          title: Answer
+          model:
+            provider: openai_api_compatible
+            name: local/default
+            mode: chat
+            completion_params: {}
+          context: {enabled: false, variable_selector: []}
+          vision: {enabled: false}
+          prompt_template:
+            - role: system
+              text: Answer from the contract passages only, in one sentence.
+            - role: user
+              text: "{{#passages.passages#}}\n\nQuestion: {{#question.question#}}"
+      - id: compose
+        data:
+          type: code
+          title: Note text
+          code_language: python3
+          code: |
+            import json
+
+            def main(answer: str, source: str) -> dict:
+                return {"note_json": json.dumps(f"{answer}\n\nSource: {source}")}
+          variables:
+            - variable: answer
+              value_selector: [answer, text]
+            - variable: source
+              value_selector: [passages, source]
+          outputs:
+            note_json: {type: string}
+      - id: note
+        data:
+          type: http-request
+          title: Save the internal note
+          method: post
+          authorization: {type: no-auth, config: null}
+          params: ""
+          url: "{{#env.YORATH_URL#}}/api/v1/slots/conversation/create_internal_note"
+          headers: "Authorization:Bearer {{#env.YORATH_KEY#}}\nX-Yorath-Run:{{#sys.workflow_run_id#}}\nIdempotency-Key:{{#sys.workflow_run_id#}}:note\nContent-Type:application/json"
+          body:
+            type: json
+            data:
+              - type: text
+                value: '{"ticket_id": {{#start.ticket_id#}}, "body": {{#compose.note_json#}}}'
+      - id: end
+        data:
+          type: end
+          title: Done
+          outputs:
+            - variable: note
+              value_selector: [note, body]
+    edges:
+      - {source: start, target: read_thread}
+      - {source: read_thread, target: question}
+      - {source: question, target: search}
+      - {source: search, target: passages}
+      - {source: passages, target: answer}
+      - {source: answer, target: compose}
+      - {source: compose, target: note}
+      - {source: note, target: end}

@@ -103,6 +103,8 @@ def render(manifest: dict) -> str:
         f"YORATH_IMAGE_SQUID={img['squid']}",
         f"YORATH_IMAGE_UBUNTU={img['ubuntu']}",
         f"YORATH_SQUID_VERSION={manifest['egress']['squid']}",
+        f"YORATH_IMAGE_PYTHON_GATEWAY={manifest['namespace_gateway']['python']}",
+        f"YORATH_MITMPROXY_VERSION={manifest['namespace_gateway']['mitmproxy']}",
         f"YORATH_CODEX_VERSION={manifest['runtimes']['codex_cli']}",
         f"YORATH_OLLAMA_MEM_LIMIT={mem_limit}",
         f"YORATH_OLLAMA_KEEP_ALIVE={ol['keep_alive']}",

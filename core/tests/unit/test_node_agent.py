@@ -34,6 +34,9 @@ class FakeDocker:
     def labeled(self):
         return [c for c in self.containers.values() if "yorath.connected" in c.labels]
 
+    def gateways(self):  # Namespace gateways (test_ns_gateways.py): this node runs none
+        return [c for c in self.containers.values() if "yorath.ns-gateway" in c.labels]
+
     def has_image(self, image):
         return image in self.images
 
@@ -295,3 +298,24 @@ def test_an_update_adding_the_restart_label_recreates_nothing(node):
     docker.actions.clear()
     reconcile({"agents": [running()]}, docker, MANIFEST, settings)
     assert docker.actions == []
+
+
+def test_a_container_is_stopped_gracefully_before_it_is_removed():
+    """Restart killed Hermes (force remove = SIGKILL): it paused the user's Telegram session as an
+    unclean exit. The agent gets SIGTERM and time to close its sessions first."""
+    from yorath.runtime.connected.node_agent import STOP_TIMEOUT_S, DockerSdk
+
+    calls: list[tuple] = []
+
+    class Api:
+        def stop(self, cid, timeout):
+            calls.append(("stop", cid, timeout))
+
+        def remove_container(self, cid, force):
+            calls.append(("remove", cid, force))
+
+    sdk = DockerSdk.__new__(DockerSdk)
+    sdk.api = Api()
+    sdk.remove("c1")
+    assert calls == [("stop", "c1", STOP_TIMEOUT_S), ("remove", "c1", True)]
+    assert STOP_TIMEOUT_S >= 20

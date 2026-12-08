@@ -195,15 +195,22 @@ describe('Connected agents', () => {
     expect(how).toHaveTextContent(
       'Telegram accepts the bot @yorath_bot and answers 42. Write to it in Telegram.',
     )
-    // the certificate reaches the client machine by a ready command, checked by its fingerprint
-    const cert = await screen.findByLabelText('Get the certificate on your computer')
-    expect(cert).toHaveTextContent(
+    // the certificate reaches the client machine one of two ways, each its own block with a copy button
+    const ssh = await screen.findByLabelText('Copy the certificate over SSH')
+    expect(ssh).toHaveTextContent(
       `scp root@${window.location.hostname}:/opt/yorath/installer/yorath-root-ca.crt .`,
     )
-    expect(cert).toHaveTextContent(
+    expect(ssh).not.toHaveTextContent('curl')
+    const download = screen.getByLabelText('Download the certificate and check it')
+    expect(download).toHaveTextContent(
       `curl -k -o yorath-root-ca.crt ${window.location.origin}/yorath-root-ca.crt`,
     )
-    expect(cert).toHaveTextContent('openssl x509 -in yorath-root-ca.crt -noout -fingerprint -sha256')
+    expect(download).toHaveTextContent('openssl x509 -in yorath-root-ca.crt -noout -fingerprint -sha256')
+    expect(download).not.toHaveTextContent('#')
+    expect(screen.getByRole('button', { name: 'Copy: Copy the certificate over SSH' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Copy: Download the certificate and check it' }),
+    ).toBeInTheDocument()
     expect(
       await screen.findByText(
         /AE:4B:32:80:E5:6E:2F:AF:83:F4:14:A6:E3:DA:BE:9D:5F:BE:18:97:65:44:C0:5F:ED:12:1A:CC:B8:5B:53:FC/,

@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, update
 
 from tests.fixtures.corpus import AGENTS_DIR, OWNER
+from tests.fixtures.world import bind_models
 from yorath.control.agents.loader import sync_agents_dir
 from yorath.control.cluster import placements
 from yorath.control.cluster import service as cluster
@@ -447,6 +448,8 @@ async def test_main_node_without_chat_model_is_control_only(world, session, back
     # the last placement of the default model is not removed by accident
     r = await world.owner.post("/cluster/models/remove", json={"model": "gemma4:e2b"})
     assert r.status_code == 409 and r.json()["detail"]["code"] == "default_would_be_unavailable"
+    bound = await bind_models(world.owner, "research-agent", ["local/default", "local/gemma4:e2b"])
+    assert bound["status"] == "active"
     await world.owner.post("/cluster/models/default", json={"model": "qwen3.5:9b"})
     r = await world.owner.post("/cluster/models/remove", json={"model": "gemma4:e2b"})
     assert r.json() == {"removed": ["main/ollama"]}
@@ -462,6 +465,15 @@ async def test_main_node_without_chat_model_is_control_only(world, session, back
     assert backends.node_gateway[-1] == "10.88.0.2 /ollama/gpu0/api/chat"
     r = await ask(world, "local/gemma4:e2b")
     assert r.status_code == 502 and r.json()["error"]["code"] == "model_not_found"
+    # a Deployment bound to the removed model is checked again: degraded until it is unbound
+    research = next(
+        a["deployment"] for a in (await world.owner.get("/agents")).json()
+        if a["name"] == "research-agent"
+    )  # fmt: skip
+    assert (research["status"], research["problems"]) == (
+        "degraded",
+        [{"slot": "model", "code": "resource_disabled", "detail": "model local/gemma4:e2b is disabled"}],
+    )  # fmt: skip
     removed = await audit(session, AuditEventType.MODEL_REMOVED)
     assert [(e.model, e.details["servers"], e.details["forgotten"]) for e in removed] == [
         ("gemma4:e2b", ["main/ollama"], True)
@@ -537,12 +549,14 @@ async def test_cli_places_on_node_lists_and_removes(world, session, backends):
     assert [name for (name,) in rows.all()] == ["gpu0"]
 
 
-def test_local_wildcard_in_agent_card_covers_catalog_models_only():
-    card = ["local/default", "local/*"]
-    assert placements.card_allows(card, "local/qwen3.5:9b") is True
-    assert placements.card_allows(card, "local/embeddings") is False
-    assert placements.card_allows(card, "openrouter/default") is False
-    assert placements.card_allows(["local/default"], "local/qwen3.5:9b") is False
+def test_local_wildcard_in_a_model_binding_covers_catalog_models_only():
+    from yorath.control.deployments.bindings import model_allows
+
+    bound = ["local/default", "local/*"]
+    assert model_allows(bound, "local/qwen3.5:9b") is True
+    assert model_allows(bound, "local/embeddings") is False
+    assert model_allows(bound, "openrouter/default") is False
+    assert model_allows(["local/default"], "local/qwen3.5:9b") is False
 
 
 # --- migration of an existing installation ---------------------------------------------------

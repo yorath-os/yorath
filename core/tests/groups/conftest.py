@@ -2,7 +2,7 @@
 
 The ``<name>_test`` database on the YORATH_DATABASE_URL server is created on the first run; the
 running stack's data is not touched. The schema goes through migrations once per session (down and
-up), tables are cleared before each test. No database means a failure, not a skip (R3).
+up), tables are cleared before each test (Namespace ``default`` is put back). No database means a failure, not a skip (R3).
 """
 
 import asyncio
@@ -18,6 +18,8 @@ from sqlalchemy import make_url, text
 from tests.fixtures.stubs import Backends
 from yorath.app import create_app
 from yorath.control.journal import Journal
+from yorath.control.model import DEFAULT_NAMESPACE_ID
+from yorath.control.tools.catalog import ensure_builtin
 from yorath.db import make_engine, make_sessions
 from yorath.enforcement import gateway
 from yorath.enforcement.secrets import DbSecretStore
@@ -86,24 +88,42 @@ def database_url() -> str:
         test_url = _ensure_test_database(url)
     except OSError as exc:
         pytest.fail(f"the YORATH_DATABASE_URL database is unavailable: {exc}", pytrace=False)
+    # the previous run's rows may not fit an older schema (names repeated across Namespaces)
+    asyncio.run(_truncate(test_url, seed=False))
     _alembic(test_url, "downgrade", "base")
     _alembic(test_url, "upgrade", "head")
     return test_url
 
 
-@pytest.fixture(autouse=True)
-async def clean_tables(database_url):
-    """Test independence: all tables except reference ones. TRUNCATE bypasses the audit trigger."""
-    engine = make_engine(database_url)
+async def _truncate(url: str, *, seed: bool) -> None:
+    """All tables except reference ones. TRUNCATE bypasses the audit trigger."""
+    engine = make_engine(url)
     try:
         async with engine.begin() as conn:
             rows = await conn.execute(
                 text("select tablename from pg_tables where schemaname = 'public'")
             )
             tables = sorted({r[0] for r in rows} - REFERENCE_TABLES)
-            await conn.execute(text(f"truncate {', '.join(tables)} cascade"))
+            if tables:
+                await conn.execute(text(f"truncate {', '.join(tables)} cascade"))
+            if seed:
+                # Namespace ``default`` is a row of migration 0008 that every installation has
+                await conn.execute(
+                    text("insert into namespaces (id, name) values (:id, 'default')"),
+                    {"id": DEFAULT_NAMESPACE_ID},
+                )
+        if seed:
+            # the built-in tool provider and its operations: rows of migration 0010
+            async with make_sessions(engine)() as session:
+                await ensure_builtin(session)
     finally:
         await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def clean_tables(database_url):
+    """Test independence: every test starts from the migrated, empty installation."""
+    await _truncate(database_url, seed=True)
 
 
 @pytest.fixture

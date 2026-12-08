@@ -120,6 +120,7 @@ async def run_connected(
             ctx.execution_id,
             f"invoke_agent {ctx.agent.name}",
             SpanKind.EXECUTION,
+            namespace_id=ctx.namespace_id,
             attempt_id=ctx.attempt.id,
             agent_id=ctx.agent.id,
             attributes=agent_attributes(ctx.agent.name, **{"yorath.control_level": "gateway"}),

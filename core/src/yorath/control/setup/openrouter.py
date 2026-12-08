@@ -23,7 +23,7 @@ async def verify_key(http: httpx.AsyncClient, base_url: str, api_key: str) -> Ke
     """``invalid``: the key is rejected (401); ``denied``: the provider refuses the server (403,
     which is how OpenRouter shows a regional block). Network errors raise an httpx exception."""
     r = await http.get(
-        f"{base_url.rstrip('/')}/models",
+        f"{base_url.rstrip('/')}/key",
         headers={"Authorization": f"Bearer {api_key}"},
         timeout=15,
     )
@@ -38,11 +38,17 @@ async def verify_key(http: httpx.AsyncClient, base_url: str, api_key: str) -> Ke
 WINDOW_UNKNOWN = 32768  # the catalog didn't answer: a usable window, not the CPU 4,096
 
 
-async def fetch_model(
+class CatalogUnavailable(Exception):
+    pass
+
+
+class ModelNotFound(Exception):
+    pass
+
+
+async def catalog_model(
     http: httpx.AsyncClient, base_url: str, api_key: str, model_id: str
-) -> tuple[tuple[Decimal, Decimal] | None, int | None]:
-    """Price per million tokens (input, output) and context window from the OpenRouter catalog;
-    None for what is unavailable."""
+) -> dict[str, Any]:
     try:
         r = await http.get(
             f"{base_url.rstrip('/')}/models",
@@ -50,13 +56,34 @@ async def fetch_model(
             timeout=15,
         )
         r.raise_for_status()
-        item = next((i for i in r.json().get("data", []) if i.get("id") == model_id), None)
-    except httpx.HTTPError, ValueError:
+        catalog = r.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise CatalogUnavailable from exc
+    data = catalog.get("data") if isinstance(catalog, dict) else None
+    if not isinstance(data, list):
+        raise CatalogUnavailable
+    for item in data:
+        if isinstance(item, dict) and item.get("id") == model_id:
+            return item
+    raise ModelNotFound
+
+
+async def fetch_model(
+    http: httpx.AsyncClient, base_url: str, api_key: str, model_id: str
+) -> tuple[tuple[Decimal, Decimal] | None, int | None]:
+    """Price per million tokens (input, output) and context window from the OpenRouter catalog;
+    None for what is unavailable."""
+    try:
+        item = await catalog_model(http, base_url, api_key, model_id)
+    except CatalogUnavailable, ModelNotFound:
         return None, None
-    if item is None:
-        return None, None
+    return model_metadata(item)
+
+
+def model_metadata(item: dict[str, Any]) -> tuple[tuple[Decimal, Decimal] | None, int | None]:
     window = item.get("context_length")
-    window = int(window) if isinstance(window, int | float) and window > 0 else None
+    window = int(window) if type(window) is int and window > 0 else None
+    prices: tuple[Decimal, Decimal] | None
     try:
         price = item.get("pricing") or {}
         million = Decimal(1_000_000)
@@ -64,9 +91,16 @@ async def fetch_model(
             Decimal(str(price["prompt"])) * million,
             Decimal(str(price["completion"])) * million,
         )
-    except KeyError, ValueError, ArithmeticError:
+        # The resource stores prices in NUMERIC(12, 6).
+        if not all(p.is_finite() and 0 <= p <= Decimal("999999.999999") for p in prices):
+            prices = None
+    except KeyError, TypeError, ValueError, ArithmeticError:
         prices = None
     return prices, window
+
+
+def metadata_warnings(prices: tuple[Decimal, Decimal] | None, window: int | None) -> list[str]:
+    return ([] if prices else ["pricing_unavailable"]) + ([] if window else ["window_unavailable"])
 
 
 async def refresh_external_windows(

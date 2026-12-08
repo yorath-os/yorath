@@ -347,4 +347,35 @@ describe('Chat', () => {
     await userEvent.selectOptions(screen.getByLabelText('Agent for a new conversation'), 'research-agent')
     expect(field).toHaveValue('document-assistant')
   })
+
+  it('a Namespace with one agent that is not the default one still starts a conversation with it', async () => {
+    const only = { id: 'a9', name: 'techagent1', description: 'Answers about contracts', default: false }
+    const made = { ...CONV, id: 'c9', agent_id: 'a9' }
+    let created = false
+    const api = stubApi({
+      'GET /api/chat/agents': [only],
+      'GET /api/chat/conversations': () => ({ status: 200, body: created ? [made] : [] }),
+      'GET /api/chat/models?agent=techagent1': [LOCAL],
+      'POST /api/chat/conversations': () => {
+        created = true
+        return { status: 201, body: made }
+      },
+      'GET /api/chat/conversations/c9/messages': [],
+    })
+    render(<Chat />)
+    expect(await screen.findByRole('heading', { name: /Chat · techagent1/ })).toBeInTheDocument()
+    expect(screen.getByLabelText('Agent')).toHaveValue('techagent1')
+    await userEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+    await waitFor(() => expect(api.bodyOf('POST /api/chat/conversations')).toEqual({ agent: 'techagent1' }))
+    expect(screen.queryByText(/Could not create a conversation/)).not.toBeInTheDocument()
+    api.assertAllAnswered()
+  })
+
+  it('a Namespace without a chat agent says so instead of an empty window', async () => {
+    const api = stubApi({ 'GET /api/chat/agents': [], 'GET /api/chat/conversations': [] })
+    render(<Chat />)
+    expect(await screen.findByText(/No agent of this Namespace takes chat questions/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Agents' })).toHaveAttribute('href', '#agents')
+    api.assertAllAnswered()
+  })
 })

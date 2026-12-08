@@ -6,10 +6,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from tests.fixtures.world import ask, seed_chat
+from tests.fixtures.world import PUBLIC_MODEL, ask, ask_model, seed_chat
 from yorath.control.model import (
     Cluster,
-    DataClass,
     Execution,
     ExecutionAttempt,
     ExecutionStatus,
@@ -75,9 +74,9 @@ async def test_summary_lists_running_task(world, session):
 
 
 async def test_summary_shows_policy_denials_with_reason(make_app, session, tmp_path):
-    api, _ = await seed_chat(session, make_app, tmp_path, external_classes=[DataClass.PUBLIC])
+    api, _ = await seed_chat(session, make_app, tmp_path, public_model=True)
     conversation = (await api.post("/chat/conversations", json={})).json()["id"]
-    await ask(api, conversation, QUESTION)
+    await ask_model(api, conversation, QUESTION, PUBLIC_MODEL)
     policies = (await api.get("/desk/summary")).json()["policies"]
     assert policies["denied"] >= 1 and policies["reasons"][0]["count"] >= 1
     assert policies["reasons"][0]["reason"]

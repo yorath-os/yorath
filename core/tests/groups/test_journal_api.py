@@ -79,7 +79,10 @@ async def test_filters(journal, session, backends):
 
     agent = (await api.get("/journal/events?agent=document-assistant&limit=200")).json()
     assert agent and {e["agent"] for e in agent} == {"document-assistant"}
-    assert (await api.get("/journal/events?agent=research-agent")).json() == []
+    # research-agent did not run: only its Deployment events (deployment.*) name it
+    research = (await api.get("/journal/events?agent=research-agent")).json()
+    assert research and [e for e in research if e["execution_id"]] == []
+    assert {e["event_type"] for e in research} <= {"deployment.created", "deployment.activated"}
 
 
 async def test_pages_do_not_overlap(journal):

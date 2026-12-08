@@ -26,7 +26,7 @@ describe('Data', () => {
       'GET /api/data/documents': [],
       'POST /api/data/assets/a2/records': { status: 201, body: { rows: 4 } },
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     expect(await screen.findByText('rows: 4')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Enable the HR demo set' })).not.toBeInTheDocument()
     expect(screen.getByText('documents: 3')).toBeInTheDocument()
@@ -61,7 +61,7 @@ describe('Data', () => {
         status,
       })),
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     for (const label of ['uploaded', 'parsed', 'indexing', 'ready', 'error']) {
       expect(await screen.findByText(label)).toBeInTheDocument()
     }
@@ -76,7 +76,7 @@ describe('Data', () => {
         body: { detail: { message: 'missing columns: manager_id' } },
       },
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     await pickCsv(await screen.findByLabelText('CSV file'))
     submit('Upload table')
     expect(await screen.findByText('error: missing columns: manager_id')).toBeInTheDocument()
@@ -89,7 +89,7 @@ describe('Data', () => {
       'GET /api/data/documents': [],
       'POST /api/data/demo-hr': { status: 201, body: { users: [user], rows: 15 } },
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     await userEvent.click(await screen.findByRole('button', { name: 'Enable the HR demo set' }))
     expect(await screen.findByText('pw-1')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('shown only once')
@@ -105,7 +105,7 @@ describe('Data', () => {
         body: { detail: { message: 'the demo set is already enabled' } },
       },
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     await userEvent.click(await screen.findByRole('button', { name: 'Enable the HR demo set' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('the demo set is already enabled')
   })
@@ -116,7 +116,7 @@ describe('Data', () => {
       'GET /api/data/documents': [],
       'POST /api/data/assets': { status: 201, body: TABLE },
     })
-    render(<Data />)
+    render(<Data canManage canDemo />)
     expect(screen.queryByRole('button', { name: 'Upload table' })).not.toBeInTheDocument()
     await userEvent.type(await screen.findByPlaceholderText('source name (slug)'), 'hr-vacations')
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Source kind' }), 'records')
@@ -124,5 +124,15 @@ describe('Data', () => {
     expect(await screen.findByText('source created')).toBeInTheDocument()
     expect(api.calls.filter((c) => c.key === 'GET /api/data/assets')).toHaveLength(2) // the list was refreshed
     expect(api.bodyOf('POST /api/data/assets')).toMatchObject({ name: 'hr-vacations', kind: 'records' })
+  })
+
+  it('an editor uploads documents but gets no form for a new source or the demo set', async () => {
+    const api = stubApi({ 'GET /api/data/assets': [DOCS], 'GET /api/data/documents': [] })
+    render(<Data canManage={false} canDemo={false} />)
+    expect(await screen.findByText('documents: 3')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /Upload documents/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add source' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: /HR demo/ })).not.toBeInTheDocument()
+    api.assertAllAnswered()
   })
 })

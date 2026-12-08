@@ -30,6 +30,15 @@ def main(argv: list[str] | None = None) -> int:
     from yorath.control.cluster.cli import add_parser as add_node_parser
 
     add_node_parser(sub)
+    from yorath.control.namespaces.cli import add_parser as add_namespace_parser
+
+    add_namespace_parser(sub)
+    from yorath.control.deployments.cli import add_parser as add_deploy_parser
+
+    add_deploy_parser(sub)
+    from yorath.control.tools.cli import add_parser as add_tool_parser
+
+    add_tool_parser(sub)
     sa = sub.add_parser("sync-agents", help="create agents and revisions from md files")
     sa.add_argument(
         "--dir", type=Path, default=None, help="agents/ directory (defaults to the settings)"
@@ -107,6 +116,18 @@ def main(argv: list[str] | None = None) -> int:
         from yorath.control.cluster.cli import run as node_cli
 
         return asyncio.run(node_cli(a))
+    if a.cmd == "namespace":
+        from yorath.control.namespaces import cli as namespace_cli
+
+        return asyncio.run(namespace_cli.run(a))
+    if a.cmd in ("tool", "connection"):
+        from yorath.control.tools.cli import run as tool_run
+
+        return asyncio.run(tool_run(a))
+    if a.cmd in ("deploy", "runtime"):
+        from yorath.control.deployments.cli import run as deploy_run
+
+        return asyncio.run(deploy_run(a))
     if a.cmd == "agent":
         from yorath.control.agents.connected_cli import run as agent_run
 
@@ -231,6 +252,7 @@ async def _record_restore(a: argparse.Namespace) -> int:
 
 async def _sync_agents(directory: Path) -> int:
     from yorath.control.agents.loader import AgentFileError, sync_agents_dir, sync_custom_agents
+    from yorath.control.agents.migrate import migrate_custom_agents
     from yorath.control.identity.service import ensure_service_accounts
     from yorath.db import make_engine, make_sessions
 
@@ -242,6 +264,10 @@ async def _sync_agents(directory: Path) -> int:
             except AgentFileError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
+            # files of the removed header format in agents/custom get slots (decision 48)
+            version = load_manifest(get_settings().manifest_path).distribution.version
+            for line in await migrate_custom_agents(session, directory, version):
+                print(line)
             custom, custom_warnings = await sync_custom_agents(session, directory)
             results = [*results, *custom]
             created, warnings = await ensure_service_accounts(session)
@@ -262,6 +288,7 @@ async def _create_user(login: str, display_name: str, role: str, password: str) 
 
     from yorath.control.identity.schemas import UserCreate
     from yorath.control.identity.service import IdentityError, create_user
+    from yorath.control.model import DEFAULT_NAMESPACE_ID
     from yorath.db import make_engine, make_sessions
 
     try:
@@ -273,7 +300,9 @@ async def _create_user(login: str, display_name: str, role: str, password: str) 
     try:
         async with make_sessions(engine)() as session:
             try:
-                user = await create_user(session, None, data, actor=None)
+                user = await create_user(
+                    session, None, data, actor=None, namespace_id=DEFAULT_NAMESPACE_ID
+                )
             except IdentityError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
@@ -392,6 +421,10 @@ def _bootstrap() -> int:
 
 
 async def _sync_policies() -> int:
+    """The built-in set in every Namespace: rows nobody edited follow the built-in version."""
+    from sqlalchemy import select
+
+    from yorath.control.model import Namespace
     from yorath.db import make_engine, make_sessions
     from yorath.enforcement.pdp import CedarPDP, PolicyValidationError
     from yorath.enforcement.policy_store import load_policy_text, sync_default_policies
@@ -399,20 +432,25 @@ async def _sync_policies() -> int:
     engine = make_engine(get_settings().database_url)
     try:
         async with make_sessions(engine)() as session:
-            report = await sync_default_policies(session)
-            text = await load_policy_text(session) or ""
-        for name in report.created:
-            print(f"{name}: created")
-        for name in report.updated:
-            print(f"{name}: updated to the built-in version")
-        for w in report.warnings:
-            print(f"warning: {w}", file=sys.stderr)
-        try:
-            CedarPDP().load(text)
-        except PolicyValidationError as exc:
-            print(f"error: policy set in the database is invalid: {exc}", file=sys.stderr)
-            return 1
-        print("policy set is valid")
+            namespaces = (await session.execute(select(Namespace.id, Namespace.name))).all()
+            texts: dict[str, tuple[Any, str]] = {}
+            for ns_id, ns_name in namespaces:
+                report = await sync_default_policies(session, ns_id)
+                texts[ns_name] = (ns_id, await load_policy_text(session, ns_id) or "")
+                for name in report.created:
+                    print(f"{ns_name}/{name}: created")
+                for name in report.updated:
+                    print(f"{ns_name}/{name}: updated to the built-in version")
+                for w in report.warnings:
+                    print(f"warning: {ns_name}/{w}", file=sys.stderr)
+        pdp = CedarPDP()
+        for ns_name, (ns_id, text) in sorted(texts.items()):
+            try:
+                pdp.load(ns_id, text)
+            except PolicyValidationError as exc:
+                print(f"error: policy set of {ns_name} is invalid: {exc}", file=sys.stderr)
+                return 1
+        print("policy sets are valid")
         return 0
     finally:
         await engine.dispose()

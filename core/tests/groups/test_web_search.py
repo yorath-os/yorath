@@ -9,6 +9,7 @@ from tests.fixtures.corpus import AGENTS_DIR
 from tests.fixtures.world import ask, seed_web
 from yorath.control.journal import AuditEvent, AuditEventType
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     AgentRevision,
     DataClass,
@@ -32,6 +33,9 @@ async def test_research_agent_searches_the_web(make_app, session, backends):
     assert r.status_code == 200 and "query text" in r.json()["leaves_server"]
     assert (await api.get("/setup/status")).json()["web_search_configured"] is True
 
+    r = await api.put("/setup/tavily", json={"api_key": "tvly-replacement", "consent": True})
+    assert r.status_code == 200
+
     agents = (await api.get("/chat/agents")).json()
     assert {a["name"] for a in agents} == {"document-assistant", "research-agent"}
     assert (await api.post("/chat/conversations", json={"agent": "nobody"})).status_code == 404
@@ -46,10 +50,11 @@ async def test_research_agent_searches_the_web(make_app, session, backends):
     cites = next(p for e, p in events if e == "citations")["citations"]
     assert cites[0]["url"] == "https://www.dol.gov/vacation" and cites[0]["data_class"] == "public"
     assert backends.tavily == [
-        # the key is tried once when saved (one result), then the agent's search
+        # Each save probes its key. The agent uses the replacement for search.
         {"auth": "Bearer tvly-test-key", "body": {"query": "test", "max_results": 1}},
+        {"auth": "Bearer tvly-replacement", "body": {"query": "test", "max_results": 1}},
         {
-            "auth": "Bearer tvly-test-key",
+            "auth": "Bearer tvly-replacement",
             "body": {"query": "vacation in the USA", "max_results": 5},
         },
     ]
@@ -81,9 +86,12 @@ async def test_confidential_context_blocks_web_search(make_app, session, backend
     api, app = await seed_web(session, make_app, backends)
     await app.state.secrets.put("tavily_api_key", "tvly-test-key")
     owner = await session.scalar(select(User).where(User.role == "owner"))
-    agent, rev, card, body = await load_agent(session, "research-agent", AGENTS_DIR)
+    agent, rev, card, body, deployment = await load_agent(
+        session, "research-agent", AGENTS_DIR, DEFAULT_NAMESPACE_ID
+    )
     ctx = await open_context(
         session, app.state.journal, agent=agent, revision=rev, card=card, body=body,
+        deployment=deployment,
         actor=owner, effective_principal=owner, trigger=ExecutionTrigger.USER_MESSAGE,
     )  # fmt: skip
     app.state.contexts.add(ctx)

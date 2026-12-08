@@ -30,7 +30,10 @@ describe('API keys', () => {
     const { unmount } = render(<ApiKeys owner={false} />)
     await userEvent.type(await screen.findByLabelText('Key name'), 'laptop')
     await userEvent.click(screen.getByRole('button', { name: 'Create key' }))
-    expect(await screen.findByDisplayValue(SECRET)).toBeInTheDocument()
+    expect(await screen.findByLabelText('Key')).toHaveTextContent(SECRET)
+    // every command and value has its own copy button in the corner
+    for (const block of ['Key', 'Request example', 'Codex provider', 'Codex profile'])
+      expect(screen.getByRole('button', { name: `Copy: ${block}` })).toBeInTheDocument()
     expect(screen.getByLabelText('Request example')).toHaveTextContent(`Bearer ${SECRET}`)
     expect(screen.getByLabelText('Request example')).toHaveTextContent('/v1/chat/completions')
     expect(api.bodyOf('POST /api/api-keys')).toEqual({ name: 'laptop' })
@@ -38,7 +41,7 @@ describe('API keys', () => {
     unmount() // page reload: the value no longer arrives
     render(<ApiKeys owner={false} />)
     expect(await screen.findByText('yorath_key_AbCdEfG…')).toBeInTheDocument()
-    expect(screen.queryByDisplayValue(SECRET)).not.toBeInTheDocument()
+    expect(screen.queryByText(SECRET)).not.toBeInTheDocument()
     expect(screen.queryByText('User')).not.toBeInTheDocument()
   })
 
@@ -144,6 +147,25 @@ describe('Models of a key', () => {
     { name: 'openrouter/default', context_length: 131072, external: true },
   ]
 
+  it('uses the allowed model in curl and Codex examples', async () => {
+    stubApi({
+      'GET /api/api-keys': [],
+      'GET /api/api-keys/models': CATALOG,
+      'POST /api/api-keys': {
+        status: 201,
+        body: { ...KEY, key: SECRET, models: ['openrouter/default'] },
+      },
+    })
+    render(<ApiKeys owner={false} />)
+    await userEvent.type(await screen.findByLabelText('Key name'), 'laptop')
+    await userEvent.click(screen.getByRole('radio', { name: 'Only these models' }))
+    await userEvent.click(screen.getByRole('checkbox', { name: /openrouter\/default/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Create key' }))
+    expect(await screen.findByLabelText('Request example')).toHaveTextContent('"model": "openrouter/default"')
+    expect(screen.getByLabelText('Codex profile')).toHaveTextContent('model = "openrouter/default"')
+    expect(screen.getByLabelText('Codex profile')).toHaveTextContent('model_context_window = 131072')
+  })
+
   it('a new key gets every model by default; ticking narrows it', async () => {
     const api = stubApi({
       'GET /api/api-keys': [],
@@ -157,7 +179,7 @@ describe('Models of a key', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: /local\/default/ }))
     expect(screen.getByRole('checkbox', { name: /openrouter\/default.*leaves the server/ })).not.toBeChecked()
     await userEvent.click(screen.getByRole('button', { name: 'Create key' }))
-    expect(await screen.findByDisplayValue(SECRET)).toBeInTheDocument()
+    expect(await screen.findByLabelText('Key')).toHaveTextContent(SECRET)
     expect(api.bodyOf('POST /api/api-keys')).toEqual({ name: 'laptop', models: ['local/default'] })
   })
 

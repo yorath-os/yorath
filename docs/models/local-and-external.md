@@ -5,15 +5,22 @@ description: "The local model is the default; an external model through OpenRout
 
 Yorath answers with a **local model** by default: it runs in Ollama on your server, and nothing leaves the server. The setup wizard picks it for your hardware — `gemma4:e2b` without a GPU, `qwen3.5:9b` with one — see [Tested models and hardware](tested.md).
 
-An **external model** is optional. Add an OpenRouter key on the wizard's "External services" step and confirm that you agree to send data to it. Then any agent can use it: pick it under "Model" on the agent's card (Agents → the agent), Hermes and OpenClaw included; the Developer Agent uses it by default. Its context window comes from the OpenRouter catalog (up to 131,072 tokens). For clients of `/v1`, the key's models decide: see [API](../reference/api.md).
+An **external model** is optional. Add an OpenRouter key on the wizard's "External services" step and confirm that you agree to send data to it. Then any agent can use it: bind it to the agent's `model` slot with "Change bindings" on the agent's card (Agents → the agent), Hermes and OpenClaw included; the Developer Agent uses it by default. Its context window comes from the OpenRouter catalog (up to 131,072 tokens). For clients of `/v1`, the key's models decide: see [API](../reference/api.md).
+
+After setup, the owner can add or replace the OpenRouter key under **System → Configuration**. Enter the new key, confirm consent and save. **Configured** indicates that a key is stored. The next OpenRouter request uses the saved key.
 
 ## The agent's model
 
-Every agent uses `local/default` unless you choose another one under "Model" on its card, or with
-`yorath agent model <agent> <model>` (`default` to go back). The choice applies to the next requests;
-a connected agent (Hermes, OpenClaw) gets the model in its own settings and keeps its memory and bot.
-Hermes and OpenClaw need a context window of at least 65,536 tokens: a smaller model is refused with
-the reason. The chat shows the agent's model above the conversation.
+An agent uses the models bound to the `model` slot of its Deployment in the Namespace; the first one
+is its default (see [Deployments](../agents/deployments.md)). Change it on the agent's card with
+"Change bindings", or with `yorath agent model <agent> <model>` for the Deployment in `default`
+(`default` to go back to `local/default`). The change applies to the next requests of that Namespace
+only; a connected agent (Hermes, OpenClaw) gets the model in its own settings and keeps its memory and
+bot. Hermes and OpenClaw need a context window of at least 65,536 tokens: a smaller model is refused
+with the reason. The default model must allow the class of the agent's slots: a Document Assistant
+reading Confidential data cannot have an external model as its default (`model_class_too_low`), but
+can have it as a second model that the user picks in the chat. The chat shows the agent's model
+above the conversation.
 
 ## What may go to an external model
 

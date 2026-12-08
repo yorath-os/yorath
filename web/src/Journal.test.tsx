@@ -8,6 +8,7 @@ const EVENT = {
   id: 'e1',
   occurred_at: '2026-11-05T01:00:00Z',
   event_type: 'data.accessed',
+  namespace: 'default',
   execution_id: 'x1',
   parent_execution_id: null,
   actor: 'Lewis',
@@ -42,7 +43,7 @@ const BASE = {
 describe('Journal', () => {
   it('shows the event’s chain of origin', async () => {
     const api = stubApi(BASE)
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     expect(
       await screen.findAllByText(
         'Lewis → document-assistant r2 → query_records → hr-vacations (confidential) → permit',
@@ -83,7 +84,7 @@ describe('Journal', () => {
       'GET /api/journal/events?limit=50': [started],
       'GET /api/journal/executions/x1': { chain: [chain], events: [started], spans: [] },
     })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     expect(
       await screen.findByText('Lewis → key hermes (yorath_key_AbCdEfG…) → model-api r2'),
     ).toBeInTheDocument()
@@ -94,9 +95,120 @@ describe('Journal', () => {
     )
   })
 
+  it('a run of an external workflow shows its steps, the claimed context and the refusal', async () => {
+    const started = {
+      ...EVENT,
+      id: 'e9',
+      event_type: 'execution.started',
+      agent: 'contract-support',
+      actor: 'contract-support@alpha-svc',
+      tool: null,
+      data_asset: null,
+      data_class: null,
+      decision: null,
+      details: {},
+    }
+    const chain = {
+      id: 'x1',
+      parent_execution_id: null,
+      agent: 'contract-support',
+      revision_no: 1,
+      status: 'running',
+      trigger: 'external',
+      created_at: '',
+      finished_at: null,
+      actor: 'contract-support@alpha-svc',
+      effective_principal: 'contract-support@alpha-svc',
+      model: null,
+      max_data_class_seen: 'confidential',
+      api_key: null,
+    }
+    const step = {
+      at: '2026-11-28T09:00:00Z',
+      slot: null,
+      connection: null,
+      model: null,
+      reason: null,
+      code: null,
+      data_class: null,
+      sources: [],
+      documents: [],
+      result_ids: {},
+      withheld: null,
+      replayed: false,
+      result_state: null,
+      source_address: '198.51.100.7',
+    }
+    const run = {
+      run: 'wf-77',
+      deployment_id: 'd1',
+      deployment_key: 'yrd_AbCdEfGh…',
+      service_account: 'contract-support@alpha-svc',
+      claimed: { subject: 'owner' },
+      claimed_note: 'claimed, not verified',
+      source_address: '198.51.100.7',
+      previous_execution_id: null,
+      steps: [
+        {
+          ...step,
+          kind: 'tool',
+          slot: 'contracts',
+          operation: 'contracts.search',
+          decision: 'permit',
+          sources: ['contracts'],
+          documents: ['doc-1'],
+          data_class: 'confidential',
+        },
+        { ...step, kind: 'llm', model: 'fake-alpha', decision: 'permit', data_class: 'confidential' },
+        {
+          ...step,
+          kind: 'tool',
+          slot: 'conversation',
+          operation: 'conversation.create_internal_note',
+          decision: 'permit',
+          connection: 'alpha-queue',
+          result_ids: { article_id: 101 },
+          replayed: true,
+          result_state: 'done',
+        },
+        {
+          ...step,
+          kind: 'denied',
+          slot: 'hr',
+          operation: 'hr.query',
+          decision: 'deny',
+          code: 'slot_not_bound',
+          reason: 'slot hr is not bound to query_records in this Deployment',
+        },
+      ],
+    }
+    const api = stubApi({
+      ...BASE,
+      'GET /api/journal/events?limit=50': [started],
+      'GET /api/journal/executions/x1': { chain: [chain], events: [started], spans: [], run },
+    })
+    render(<Journal owner namespaces={['default']} />)
+    await userEvent.click(await screen.findByRole('button', { name: 'execution.started' }))
+    const card = await screen.findByRole('region', { name: 'External run' })
+    expect(within(card).getByText(/Claimed/)).toHaveTextContent(
+      'Claimed (claimed, not verified): subject owner',
+    )
+    const steps = within(card)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent)
+    expect(steps).toEqual([
+      'contracts.search permit, source contracts, documents doc-1, class confidential',
+      'model fake-alpha permit, class confidential',
+      'conversation.create_internal_note permit, connection alpha-queue, article_id 101, replayed',
+      'hr.query deny (slot_not_bound) — slot hr is not bound to query_records in this Deployment',
+    ])
+    expect(card).not.toHaveTextContent('yrd_AbCdEfGhIjKl')
+    api.assertAllAnswered()
+  })
+
   it('the denials tab requests only denials', async () => {
     const api = stubApi({ ...BASE, 'GET /api/journal/events?decision=deny&limit=50': [DENIED] })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     await screen.findByText('data.accessed')
     await userEvent.click(screen.getByRole('button', { name: 'Denials' }))
     expect(await screen.findByText('no permission for the source rows')).toBeInTheDocument()
@@ -110,7 +222,7 @@ describe('Journal', () => {
       'GET /api/journal/events?agent=document-assistant&limit=50': [EVENT],
       'GET /api/journal/events?agent=document-assistant&user=u1&limit=50': [],
     })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     await screen.findByText('data.accessed')
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'document-assistant')
     await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'User' }), 'Lewis')
@@ -157,7 +269,7 @@ describe('Journal', () => {
       ...BASE,
       'GET /api/journal/executions/x1': { chain: [chain, child], events: [DENIED], spans: [root, span] },
     })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     await userEvent.click(await screen.findByRole('button', { name: 'data.accessed' }))
     const card = await screen.findByRole('region', { name: 'Execution' })
     expect(within(card).getByText(/child:/)).toHaveTextContent('research-agent')
@@ -181,7 +293,7 @@ describe('Journal', () => {
       'GET /api/journal/events?limit=50': page,
       [`GET /api/journal/events?before=${before}&limit=50`]: [{ ...DENIED, id: 'last' }],
     })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     await userEvent.click(await screen.findByRole('button', { name: 'More' }))
     expect(await screen.findByText('no permission for the source rows')).toBeInTheDocument()
     expect(screen.getAllByRole('row')).toHaveLength(52)
@@ -213,7 +325,7 @@ describe('Journal', () => {
         },
       ],
     })
-    render(<Journal />)
+    render(<Journal owner namespaces={['default']} />)
     await userEvent.click(await screen.findByRole('button', { name: 'Network' }))
     const table = await screen.findByRole('region', { name: /Node network, last 24 hours/ })
     expect(within(table).getByText('openclaw-gw')).toBeInTheDocument()

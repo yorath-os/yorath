@@ -1,0 +1,4 @@
+# The gateway image runs Python 3.13 (mitmproxy 12): the formatter must not rewrite this package
+# into the syntax of the core's 3.14 (for example ``except A, B:`` without parentheses).
+extend = "../../../../pyproject.toml"
+target-version = "py312"

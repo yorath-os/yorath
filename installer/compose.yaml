@@ -68,7 +68,7 @@ services:
       YORATH_GITHUB_API_URL: ${YORATH_GITHUB_API_URL:-https://api.github.com}
       # internet access through a proxy (install.sh YORATH_EGRESS_PROXY); empty means direct
       HTTPS_PROXY: ${YORATH_EGRESS_PROXY:-}
-      NO_PROXY: localhost,127.0.0.1,ollama,db,web,core,sandbox-runner,egress-proxy
+      NO_PROXY: localhost,127.0.0.1,ollama,db,web,core,sandbox-runner,egress-proxy,connector-zammad
     volumes:
       - documents-data:/data/documents
       # yorath scan report from the host (agents outside Yorath): the core cannot see host processes
@@ -195,6 +195,36 @@ services:
       sandnet:
         ipv4_address: 172.30.0.2
     restart: unless-stopped
+
+  # Zammad connector (distribution.yaml connectors.zammad): an MCP server the owner registers as
+  # a Tool Provider at http://connector-zammad:8080/mcp; it reaches Zammad through the egress proxy
+  connector-zammad:
+    profiles: ["zammad"]
+    image: yorath-connector-zammad:${YORATH_VERSION}
+    build:
+      context: ..
+      dockerfile: connectors/zammad/Dockerfile
+      args:
+        PYTHON_IMAGE: ${YORATH_IMAGE_PYTHON}
+    environment:
+      HTTPS_PROXY: ${YORATH_EGRESS_PROXY:-}
+      HTTP_PROXY: ${YORATH_EGRESS_PROXY:-}
+    restart: unless-stopped
+
+  # the image of a Namespace egress gateway (decision 51): built with the rest so that turning a
+  # gateway on needs no network; the node agent starts one container of it per Namespace. This
+  # service only builds the image: its container prints the version and exits
+  ns-gateway-image:
+    image: yorath-ns-gateway:${YORATH_VERSION}
+    build:
+      context: ..
+      dockerfile: installer/Dockerfile.ns-gateway
+      args:
+        PYTHON_IMAGE: ${YORATH_IMAGE_PYTHON_GATEWAY:-python:3.13-slim}
+        YORATH_MITMPROXY_VERSION: ${YORATH_MITMPROXY_VERSION:-12.3.1}
+    entrypoint: ["mitmdump", "--version"]
+    network_mode: none
+    restart: "no"
 
   sandbox-image:
     profiles: ["build-sandbox"]

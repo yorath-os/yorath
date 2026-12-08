@@ -40,8 +40,9 @@ function ClassBadge({ value }: { value: string }) {
   return dataClass ? <DataClassBadge dataClass={dataClass} /> : value
 }
 
-// The "Data" page (invariant 3): sources with a class and access rules, documents with parsing status.
-export default function Data() {
+// The "Data" page (invariant 3): sources of the chosen Namespace with a class and access rules,
+// documents with parsing status. An admin creates sources; an editor uploads and deletes documents.
+export default function Data({ canManage, canDemo }: { canManage: boolean; canDemo: boolean }) {
   const [assets, setAssets] = useState<Asset[]>([])
   const [docs, setDocs] = useState<Doc[]>([])
   const [log, setLog] = useState<string[]>([])
@@ -180,59 +181,66 @@ export default function Data() {
                 ]}
               />
             </Card>
-            <Card title="New source">
-              <form className="a3-form" onSubmit={onCreate}>
-                <div className="a3-form-row">
-                  <Field label="Name">
-                    {({ id }) => (
-                      <input
-                        id={id}
-                        className="a3-input"
-                        name="name"
-                        placeholder="source name (slug)"
-                        pattern="[a-z0-9][a-z0-9-]{1,98}"
-                        required
-                      />
-                    )}
-                  </Field>
-                  <Field label="Class">
-                    {({ id }) => (
-                      <select id={id} className="a3-input" name="data_class" defaultValue="internal">
-                        {CLASSES.map((c) => (
-                          <option key={c}>{c}</option>
-                        ))}
-                      </select>
-                    )}
-                  </Field>
-                  <Field label="Source kind">
-                    {({ id }) => (
-                      <select id={id} className="a3-input" name="kind" defaultValue="documents">
-                        <option value="documents">documents</option>
-                        <option value="records">table</option>
-                      </select>
-                    )}
-                  </Field>
-                </div>
-                <div className="a3-form-row">
-                  <Field label="Roles" hint="Comma-separated">
-                    {({ id, describedBy }) => (
-                      <input id={id} className="a3-input" name="roles" aria-describedby={describedBy} />
-                    )}
-                  </Field>
-                  <Field label="Departments" hint="Comma-separated">
-                    {({ id, describedBy }) => (
-                      <input id={id} className="a3-input" name="departments" aria-describedby={describedBy} />
-                    )}
-                  </Field>
-                </div>
-                <div>
-                  <Button variant="primary" type="submit">
-                    Add source
-                  </Button>
-                </div>
-              </form>
-            </Card>
-            <DemoHr enabled={assets.some((a) => a.name === 'hr-vacations')} onEnabled={reload} />
+            {canManage && (
+              <Card title="New source">
+                <form className="a3-form" onSubmit={onCreate}>
+                  <div className="a3-form-row">
+                    <Field label="Name">
+                      {({ id }) => (
+                        <input
+                          id={id}
+                          className="a3-input"
+                          name="name"
+                          placeholder="source name (slug)"
+                          pattern="[a-z0-9][a-z0-9-]{1,98}"
+                          required
+                        />
+                      )}
+                    </Field>
+                    <Field label="Class">
+                      {({ id }) => (
+                        <select id={id} className="a3-input" name="data_class" defaultValue="internal">
+                          {CLASSES.map((c) => (
+                            <option key={c}>{c}</option>
+                          ))}
+                        </select>
+                      )}
+                    </Field>
+                    <Field label="Source kind">
+                      {({ id }) => (
+                        <select id={id} className="a3-input" name="kind" defaultValue="documents">
+                          <option value="documents">documents</option>
+                          <option value="records">table</option>
+                        </select>
+                      )}
+                    </Field>
+                  </div>
+                  <div className="a3-form-row">
+                    <Field label="Roles" hint="Comma-separated">
+                      {({ id, describedBy }) => (
+                        <input id={id} className="a3-input" name="roles" aria-describedby={describedBy} />
+                      )}
+                    </Field>
+                    <Field label="Departments" hint="Comma-separated">
+                      {({ id, describedBy }) => (
+                        <input
+                          id={id}
+                          className="a3-input"
+                          name="departments"
+                          aria-describedby={describedBy}
+                        />
+                      )}
+                    </Field>
+                  </div>
+                  <div>
+                    <Button variant="primary" type="submit">
+                      Add source
+                    </Button>
+                  </div>
+                </form>
+              </Card>
+            )}
+            {canDemo && <DemoHr enabled={assets.some((a) => a.name === 'hr-vacations')} onEnabled={reload} />}
             <Card title="Upload documents">
               <form className="a3-form" onSubmit={onUpload}>
                 <div className="a3-form-row">

@@ -3,14 +3,16 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -26,6 +28,7 @@ from yorath.control.setup.ollama import (
     LOCAL_CHAT,
     LOCAL_EMBEDDINGS,
     OllamaClient,
+    models_changed,
     register_model,
 )
 from yorath.db import utcnow
@@ -216,13 +219,44 @@ REGION = (
 )
 
 
-class OpenRouterIn(BaseModel):
-    api_key: str = Field(min_length=10, max_length=500)
+class ProviderKeyRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                # FastAPI's default validation response can echo credential input.
+                raise HTTPException(422, detail="invalid_key_input") from None
+
+        return handle
+
+
+provider_keys = APIRouter(route_class=ProviderKeyRoute)
+
+
+@router.get("/provider-keys")
+async def provider_key_status(_: Owner, request: Request, db: Db) -> dict[str, bool | str | None]:
+    store: DbSecretStore = request.app.state.secrets
+    names = await store.names()
+    external = await db.scalar(
+        select(ModelResource.model_id).where(ModelResource.name == EXTERNAL_DEFAULT)
+    )
+    return {
+        "openrouter": openrouter.SECRET_NAME in names,
+        "openrouter_model": external,
+        "tavily": tavily.SECRET_NAME in names,
+    }
+
+
+class ProviderKeyIn(BaseModel):
+    api_key: str = Field(min_length=10, max_length=500, pattern=r"^[!-~]+$")
     consent: bool
 
 
-@router.put("/openrouter")
-async def set_openrouter(data: OpenRouterIn, _: Owner, request: Request, db: Db) -> dict[str, Any]:
+@provider_keys.put("/openrouter")
+async def set_openrouter(data: ProviderKeyIn, _: Owner, request: Request, db: Db) -> dict[str, Any]:
     if not data.consent:
         raise HTTPException(422, detail="consent_required")
     store: DbSecretStore = request.app.state.secrets
@@ -234,25 +268,42 @@ async def set_openrouter(data: OpenRouterIn, _: Owner, request: Request, db: Db)
             request.app.state.http, settings.openrouter_url, data.api_key
         )
     except httpx.HTTPError as exc:
-        raise HTTPException(502, detail=f"openrouter_unreachable: {exc}") from exc
+        raise HTTPException(502, detail="openrouter_unreachable") from exc
     if check == "invalid":
         raise HTTPException(422, detail="invalid_api_key")
     if check == "denied":
         raise HTTPException(422, detail={"code": "provider_access_denied", "message": REGION})
-    try:
-        await store.put(openrouter.SECRET_NAME, data.api_key)
-    except SecretStoreUnavailable as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    external = request.app.state.manifest.models.default_external
+    model_query = select(ModelResource).where(ModelResource.name == EXTERNAL_DEFAULT)
+    current_model = await db.scalar(model_query)
+    external = (
+        current_model.model_id
+        if current_model is not None
+        else request.app.state.manifest.models.default_external
+    )
     prices, window = await openrouter.fetch_model(
         request.app.state.http, settings.openrouter_url, data.api_key, external
     )
     cap = request.app.state.manifest.models.external_context_max
-    model = await register_model(
-        db, EXTERNAL_DEFAULT, ModelProvider.OPENROUTER, external, EXTERNAL_CLASSES, prices=prices,
-        context_length=min(window, cap) if window else openrouter.WINDOW_UNKNOWN,
-    )  # fmt: skip
+    try:
+        await store.stage_put(db, openrouter.SECRET_NAME, data.api_key)
+    except SecretStoreUnavailable as exc:
+        raise HTTPException(503, detail="secret_store_unavailable") from exc
+
+    # The secret upsert holds a row lock through the commit, including on first setup.
+    model = await db.scalar(model_query.with_for_update().execution_options(populate_existing=True))
+    if model is None:
+        model = await register_model(
+            db, EXTERNAL_DEFAULT, ModelProvider.OPENROUTER, external, EXTERNAL_CLASSES,
+            prices=prices, context_length=min(window, cap) if window else openrouter.WINDOW_UNKNOWN,
+            commit=False,
+        )  # fmt: skip
+    elif model.model_id == external:
+        if prices is not None:
+            model.input_price_per_mtok, model.output_price_per_mtok = prices
+        if window:
+            model.context_length = min(window, cap)
     await set_setting(db, "openrouter_consent", True)
+    await models_changed(db)
     return {
         "model": {
             "name": model.name,
@@ -261,24 +312,61 @@ async def set_openrouter(data: OpenRouterIn, _: Owner, request: Request, db: Db)
             "input_price_per_mtok": str(prices[0]) if prices else None,
             "output_price_per_mtok": str(prices[1]) if prices else None,
         },
-        "warnings": ([] if prices else ["pricing_unavailable"])
-        + ([] if window else ["window_unavailable"]),
+        "warnings": openrouter.metadata_warnings(prices, window),
         "leaves_server": openrouter.LEAVES_SERVER,
     }
 
 
-class TavilyIn(BaseModel):
-    api_key: str = Field(min_length=10, max_length=500)
-    consent: bool
+class OpenRouterModelIn(BaseModel):
+    model_id: str = Field(max_length=200, pattern=r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.:-]+$")
 
 
-@router.put("/tavily")
-async def set_tavily(data: TavilyIn, _: Owner, request: Request) -> dict[str, Any]:
+@router.put("/openrouter/model")
+async def set_openrouter_model(
+    data: OpenRouterModelIn, _: Owner, request: Request, db: Db
+) -> dict[str, Any]:
+    state = request.app.state
+    try:
+        key = await state.secrets.get(openrouter.SECRET_NAME)
+    except SecretStoreUnavailable as exc:
+        raise HTTPException(503, detail="secret_store_unavailable") from exc
+    if key is None:
+        raise HTTPException(409, detail="openrouter_not_configured")
+    try:
+        item = await openrouter.catalog_model(
+            state.http, state.settings.openrouter_url, key, data.model_id
+        )
+    except openrouter.CatalogUnavailable as exc:
+        raise HTTPException(502, detail="openrouter_catalog_unavailable") from exc
+    except openrouter.ModelNotFound as exc:
+        raise HTTPException(422, detail="openrouter_model_not_found") from exc
+    model = await db.scalar(
+        select(ModelResource).where(ModelResource.name == EXTERNAL_DEFAULT).with_for_update()
+    )
+    if model is None:
+        raise HTTPException(409, detail="openrouter_not_configured")
+    prices, window = openrouter.model_metadata(item)
+    if model.model_id != data.model_id:
+        model.model_id = data.model_id
+        model.input_price_per_mtok = model.output_price_per_mtok = None
+        model.context_length = openrouter.WINDOW_UNKNOWN
+    if prices is not None:
+        model.input_price_per_mtok, model.output_price_per_mtok = prices
+    if window is not None:
+        model.context_length = min(window, state.manifest.models.external_context_max)
+    await db.commit()
+    return {"model_id": model.model_id, "warnings": openrouter.metadata_warnings(prices, window)}
+
+
+@provider_keys.put("/tavily")
+async def set_tavily(data: ProviderKeyIn, _: Owner, request: Request) -> dict[str, Any]:
     """One search of one result tries the key (one credit): a rejected key is not saved; any other
     failure saves it and says why search won't work yet (field-fixes-0-7)."""
     if not data.consent:
         raise HTTPException(422, detail="consent_required")
     store: DbSecretStore = request.app.state.secrets
+    if not store.available:
+        raise HTTPException(503, detail="secret_store_unavailable")
     answer = await tavily.probe(
         request.app.state.http, request.app.state.settings.tavily_url, data.api_key
     )
@@ -290,6 +378,9 @@ async def set_tavily(data: TavilyIn, _: Owner, request: Request) -> dict[str, An
         raise HTTPException(503, detail=str(exc)) from exc
     warning = None if answer == "ok" else tavily.REASONS[answer]
     return {"leaves_server": tavily.LEAVES_SERVER, "warning": warning}
+
+
+router.include_router(provider_keys)
 
 
 @router.post("/complete")

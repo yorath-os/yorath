@@ -1,6 +1,8 @@
 """PDP contract and the Cedar implementation (cedarpy). Schema and policy set are parsed once."""
 
 import json
+import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 import cedarpy
@@ -21,6 +23,7 @@ class EntityRef(BaseModel):
 
 
 class AuthzRequest(BaseModel):
+    namespace_id: uuid.UUID = Field(description="whose policy set decides: the run's Namespace")
     principal: EntityRef
     action: str
     resource: EntityRef
@@ -33,6 +36,7 @@ class AuthzRequest(BaseModel):
         action: str,
         resource: EntityRef,
         *,
+        namespace_id: uuid.UUID,
         agent: str,
         context_class: int,
         **extra: Any,
@@ -41,7 +45,13 @@ class AuthzRequest(BaseModel):
             "agent": EntityRef(type="Agent", id=agent).json_ref(),
             "context_class": context_class,
         }
-        return cls(principal=principal, action=action, resource=resource, context={**ctx, **extra})
+        return cls(
+            namespace_id=namespace_id,
+            principal=principal,
+            action=action,
+            resource=resource,
+            context={**ctx, **extra},
+        )
 
 
 class Decision(BaseModel):
@@ -62,7 +72,7 @@ class Decision(BaseModel):
 class PolicyDecisionPoint(Protocol):
     def authorize(self, request: AuthzRequest, entities: list[dict[str, Any]]) -> Decision: ...
 
-    def load(self, policies_text: str) -> None: ...
+    def load(self, namespace_id: uuid.UUID, policies_text: str) -> None: ...
 
 
 class PolicyValidationError(ValueError):
@@ -71,14 +81,34 @@ class PolicyValidationError(ValueError):
         self.errors = errors
 
 
+class _Loaded:
+    def __init__(self, text: str, policy_set: cedarpy.PolicySet, ids: dict[str, str]) -> None:
+        self.text, self.policy_set, self.ids = text, policy_set, ids
+
+
 class CedarPDP:
-    """Embedded Cedar: validated against the schema on load; an invalid set is not applied."""
+    """Embedded Cedar, one policy set per Namespace (decision 47): a Namespace's policies apply
+    only to its runs. Validated against the schema on load; an invalid set is not applied."""
 
     def __init__(self) -> None:
         self._schema = cedarpy.Schema.from_json_str(json.dumps(CEDAR_SCHEMA))
-        self._policy_set: cedarpy.PolicySet | None = None
-        self._ids: dict[str, str] = {}
-        self.policies_text = ""
+        self._sets: dict[uuid.UUID, _Loaded] = {}
+        # the stored policy text of a Namespace this process has not loaded (None: no such
+        # Namespace); set by the application
+        self.source: Callable[[uuid.UUID], Awaitable[str | None]] | None = None
+
+    async def ensure(self, namespace_id: uuid.UUID) -> None:
+        """Loads the set of a Namespace created by another process (the CLI, another core)
+        since the start. A Namespace that does not exist stays unloaded: ``authorize`` fails."""
+        if namespace_id in self._sets or self.source is None:
+            return
+        text = await self.source(namespace_id)
+        if text is not None:
+            self.load(namespace_id, text)
+
+    def policies_text(self, namespace_id: uuid.UUID) -> str:
+        loaded = self._sets.get(namespace_id)
+        return loaded.text if loaded else ""
 
     @staticmethod
     def validate(policies_text: str) -> list[str]:
@@ -92,21 +122,25 @@ class CedarPDP:
             return []
         return [f"{e.policy_id}: {e.error}" for e in result.errors]
 
-    def load(self, policies_text: str) -> None:
-        errors = self.validate(policies_text)
+    def load(self, namespace_id: uuid.UUID, policies_text: str) -> None:
+        errors = self.validate(policies_text) if policies_text.strip() else []
         if errors:
             raise PolicyValidationError(errors)
-        parsed = json.loads(cedarpy.policies_to_json_str(policies_text))
-        self._ids = {
-            pid: body.get("annotations", {}).get("id", pid)
-            for pid, body in parsed.get("staticPolicies", {}).items()
-        }
-        self._policy_set = cedarpy.PolicySet.from_str(policies_text)
-        self.policies_text = policies_text
+        ids: dict[str, str] = {}
+        if policies_text.strip():
+            parsed = json.loads(cedarpy.policies_to_json_str(policies_text))
+            ids = {
+                pid: body.get("annotations", {}).get("id", pid)
+                for pid, body in parsed.get("staticPolicies", {}).items()
+            }
+        self._sets[namespace_id] = _Loaded(
+            policies_text, cedarpy.PolicySet.from_str(policies_text), ids
+        )
 
     def authorize(self, request: AuthzRequest, entities: list[dict[str, Any]]) -> Decision:
-        if self._policy_set is None:
-            raise RuntimeError("policy set is not loaded")
+        loaded = self._sets.get(request.namespace_id)
+        if loaded is None:
+            raise RuntimeError(f"policy set of Namespace {request.namespace_id} is not loaded")
         ents = cedarpy.Entities.from_json_str(json.dumps(entities), self._schema)
         result = cedarpy.is_authorized(
             {
@@ -115,11 +149,11 @@ class CedarPDP:
                 "resource": request.resource.cedar(),
                 "context": request.context,
             },
-            self._policy_set,
+            loaded.policy_set,
             ents,
             self._schema,
         )
-        reasons = sorted(self._ids.get(r, r) for r in result.diagnostics.reasons)
+        reasons = sorted(loaded.ids.get(r, r) for r in result.diagnostics.reasons)
         return Decision(
             allowed=result.allowed,
             reasons=reasons,

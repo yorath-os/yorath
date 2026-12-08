@@ -7,7 +7,17 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel
-from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, false
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -21,6 +31,7 @@ class ExecutionTrigger(StrEnum):
     EVENT = "event"
     SCHEDULE = "schedule"
     API = "api"  # an external client call through the model endpoint
+    EXTERNAL = "external"  # a workflow outside Yorath with a Deployment key (decision 50)
 
 
 class ExecutionStatus(StrEnum):
@@ -51,7 +62,23 @@ class Execution(UUIDPk, CreatedAt, Base):
     """One business task. The Actor is the agent revision; both principals are foreign keys."""
 
     __tablename__ = "executions"
+    __table_args__ = (
+        # one open run of an external workflow per correlation id in a Deployment; a closed one
+        # leaves the id free for the next run (decision 50)
+        Index(
+            "uq_executions_open_run",
+            "deployment_id",
+            "correlation_id",
+            unique=True,
+            postgresql_where=text("correlation_id IS NOT NULL AND finished_at IS NULL"),
+        ),
+        Index("ix_executions_external_open", "last_activity_at", postgresql_where=text(
+            "trigger = 'external' AND finished_at IS NULL"
+        )),
+    )  # fmt: skip
 
+    # the Namespace of its Deployment (decision 47): never taken from the request
+    namespace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("namespaces.id"))
     agent_revision_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_revisions.id"))
     deployment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("deployments.id"))
     initiated_by_principal_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("principals.id"))
@@ -69,8 +96,22 @@ class Execution(UUIDPk, CreatedAt, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # the API key the call came with (/v1): a person has several: Hermes, Codex, a bot
     api_key_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_keys.id"))
+    # an external workflow (trigger ``external``): the Deployment key, the ``X-Yorath-Run`` of
+    # the calls it groups, what the workflow claims about the ticket and the initiator (never
+    # used for authorization), the time of the last call (the idle close reads it) and the run
+    # of the same correlation id that was closed before this one
+    deployment_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("deployment_keys.id", ondelete="SET NULL")
+    )
+    correlation_id: Mapped[str | None] = mapped_column(String(128))
+    claimed_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    source_address: Mapped[str | None] = mapped_column(String(64))
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    previous_execution_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("executions.id"))
 
-    parent: Mapped[Execution | None] = relationship(remote_side="Execution.id")
+    parent: Mapped[Execution | None] = relationship(
+        remote_side="Execution.id", foreign_keys=[parent_execution_id]
+    )
     attempts: Mapped[list[ExecutionAttempt]] = relationship(
         back_populates="execution", order_by="ExecutionAttempt.attempt_no"
     )

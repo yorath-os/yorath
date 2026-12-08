@@ -3,12 +3,9 @@ name: hermes
 description: "Hermes Agent (Nous Research): memory, skills, channels (Telegram); Yorath installs it as a container"
 runtime: hermes
 hosting: managed
-model: local/default
-models: [local/default]
 mode: autonomous
-tools: []
-data: []
-max_data_class: internal
+requires:
+  model: {kind: model, max_class: internal}
 triggers: [chat, api]
 ---
 Connected agent Hermes Agent (decision 34). It runs in its own container on a node and gets the Yorath

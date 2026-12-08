@@ -86,6 +86,9 @@ if [ "$(id -u)" -ne 0 ]; then
   # from the clone itself: the sudo command names the script
   out="$(cd "$ROOT" && sh installer/install.sh 2>&1)"
   contains "a clone run as a normal user prints sudo sh with the script path" "$out" "sudo sh installer/install.sh"
+  out="$(cd "$ROOT" && sh installer/install.sh --join https://main yorath_join_fixture.- 2>&1)"
+  contains "the worker sudo hint shows how to run join" "$out" 'sudo sh installer/install.sh --join <main node URL> <token>'
+  case "$out" in *yorath_join_fixture*) fail "the worker sudo hint exposes the token" "$out" ;; *) ok "the worker sudo hint hides the token" ;; esac
   # nothing reads the terminal: the stream run finishes with stdin closed (no prompt hangs)
   out="$(cd "$T" && sh -c "sh < '$SCRIPT'" </dev/null 2>&1)"; code=$?
   expect "a stream run never waits for input" "$code" "1"

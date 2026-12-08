@@ -1,4 +1,5 @@
-"""Agent registry view for My Agents: permissions from the revision, Execution summary."""
+"""Agent registry view for My Agents: slots of the revision, the Deployment of the Namespace,
+Execution summary."""
 
 import uuid
 from decimal import Decimal
@@ -7,22 +8,29 @@ from typing import Any
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yorath.control.agents.loader import CONNECTED_RUNTIMES, is_builtin_path
-from yorath.control.agents.model_choice import chosen
+from yorath.control.agents.loader import (
+    CONNECTED_RUNTIMES,
+    EXTERNAL_RUNTIMES,
+    AgentCard,
+    is_builtin_path,
+)
 from yorath.control.agents.schemas import (
     AgentOut,
     CardOut,
+    DeploymentOut,
     ExecutionOut,
     ExecutionSummary,
     OutcomeOut,
     PrincipalOut,
     RevisionOut,
-    ToolOut,
+    SlotOut,
 )
+from yorath.control.deployments import service as deployments
 from yorath.control.journal import ControlLevel
 from yorath.control.model import (
     Agent,
     AgentRevision,
+    Deployment,
     Execution,
     ExecutionAttempt,
     Hosting,
@@ -37,35 +45,34 @@ def control_level_for(runtime_name: str, hosting: Hosting = Hosting.MANAGED) -> 
     """§6: the own loop means every call goes through the Gateway; an external runtime means the
     sandbox boundary; an external agent (endpoint client) and a connected agent with its own
     runtime (OpenClaw, Hermes) have model calls, agent calls and network under control, but not
-    their tools."""
-    if hosting is Hosting.EXTERNAL or runtime_name in CONNECTED_RUNTIMES:
+    their tools. A workflow on Dify or an external runtime has the calls of its Deployment key
+    under control: the model, the data and the channels of its slots, nothing of its own logic."""
+    if hosting is Hosting.EXTERNAL or runtime_name in CONNECTED_RUNTIMES | EXTERNAL_RUNTIMES:
         return ControlLevel.GATEWAY
     return ControlLevel.TOOL if runtime_name == "native" else ControlLevel.SANDBOX
 
 
-def normalize_tools(tools: list[Any]) -> list[ToolOut]:
-    """Header ``tools``: a string or ``{name: [targets]}`` → a list of ``{name, targets}``."""
-    out: list[ToolOut] = []
-    for tool in tools or []:
-        if isinstance(tool, str):
-            out.append(ToolOut(name=tool))
-        elif isinstance(tool, dict):
-            for name, targets in tool.items():
-                out.append(ToolOut(name=str(name), targets=[str(t) for t in (targets or [])]))
-    return out
-
-
 def card_out(front_matter: dict[str, Any]) -> CardOut:
-    model = str(front_matter.get("model", "local/default"))
-    listed = [str(m) for m in front_matter.get("models") or []]
+    try:
+        card = AgentCard.model_validate(front_matter)
+    except ValueError:  # a revision of the removed header format: it has no slots
+        return CardOut(requires={}, triggers=[])
     return CardOut(
-        model=model,
-        models=listed if model in listed else [model, *listed],
-        tools=normalize_tools(front_matter.get("tools") or []),
-        data=[str(d) for d in front_matter.get("data") or []],
-        max_data_class=str(front_matter.get("max_data_class", "internal")),
-        triggers=[str(t) for t in front_matter.get("triggers") or ["chat"]],
+        requires={n: SlotOut(**s) for n, s in deployments.slots_out(card).items()},
+        triggers=[str(t) for t in card.triggers],
     )
+
+
+async def deployment_out(session: AsyncSession, deployment: Deployment) -> DeploymentOut:
+    v = await deployments.view(session, deployment)
+    return DeploymentOut(
+        id=v.id, namespace=v.namespace, agent=v.agent, status=v.status,
+        revision_policy=v.revision_policy, revision_no=v.revision_no,
+        latest_revision_no=v.latest_revision_no,
+        requires={n: SlotOut(**s) for n, s in v.requires.items()},
+        bindings=v.bindings, problems=v.problems, customized=v.customized,
+        runtime=v.runtime, external=v.external,
+    )  # fmt: skip
 
 
 def _principal_out(p: Principal | None) -> PrincipalOut | None:
@@ -86,7 +93,9 @@ async def latest_revisions(session: AsyncSession) -> dict[uuid.UUID, AgentRevisi
     return latest
 
 
-async def _summaries(session: AsyncSession) -> dict[uuid.UUID, ExecutionSummary]:
+async def _summaries(
+    session: AsyncSession, namespace_id: uuid.UUID
+) -> dict[uuid.UUID, ExecutionSummary]:
     rows = (
         await session.execute(
             select(
@@ -96,6 +105,7 @@ async def _summaries(session: AsyncSession) -> dict[uuid.UUID, ExecutionSummary]
                 func.max(Execution.created_at),
             )
             .join(AgentRevision, AgentRevision.id == Execution.agent_revision_id)
+            .where(Execution.namespace_id == namespace_id)
             .group_by(AgentRevision.agent_id, Execution.status)
         )
     ).all()
@@ -109,22 +119,44 @@ async def _summaries(session: AsyncSession) -> dict[uuid.UUID, ExecutionSummary]
     return out
 
 
-async def _costs(session: AsyncSession) -> dict[uuid.UUID, Decimal]:
+async def _costs(session: AsyncSession, namespace_id: uuid.UUID) -> dict[uuid.UUID, Decimal]:
     rows = (
         await session.execute(
             select(AgentRevision.agent_id, func.coalesce(func.sum(ExecutionAttempt.cost_usd), 0))
             .join(Execution, Execution.id == ExecutionAttempt.execution_id)
             .join(AgentRevision, AgentRevision.id == Execution.agent_revision_id)
+            .where(Execution.namespace_id == namespace_id)
             .group_by(AgentRevision.agent_id)
         )
     ).all()
     return {agent_id: Decimal(cost or 0) for agent_id, cost in rows}
 
 
-async def list_agents(session: AsyncSession) -> list[AgentOut]:
-    agents = (await session.scalars(select(Agent).order_by(Agent.name))).all()
+async def list_agents(
+    session: AsyncSession, namespace_id: uuid.UUID, *, everyone: bool
+) -> list[AgentOut]:
+    """``everyone``: the owner sees every registered agent; an admin of the Namespace only the
+    agents deployed there. Each one comes with its Deployment of the Namespace."""
+    placed = {
+        d.agent_id: d
+        for d in (
+            await session.scalars(select(Deployment).where(Deployment.namespace_id == namespace_id))
+        ).all()
+    }
+    agents = [
+        a
+        for a in (await session.scalars(select(Agent).order_by(Agent.name))).all()
+        if everyone or a.id in placed
+    ]
     runtimes = {r.id: r.name for r in (await session.scalars(select(RuntimeType))).all()}
-    accounts = {a.agent_id: a for a in (await session.scalars(select(ServiceAccount))).all()}
+    accounts = {
+        a.agent_id: a
+        for a in (
+            await session.scalars(
+                select(ServiceAccount).where(ServiceAccount.deployment_id.is_(None))
+            )
+        ).all()
+    }
     owner_ids = {a.owner_id for a in agents if a.owner_id}
     owners = (
         {
@@ -137,9 +169,8 @@ async def list_agents(session: AsyncSession) -> list[AgentOut]:
         else {}
     )
     revisions = await latest_revisions(session)
-    summaries = await _summaries(session)
-    costs = await _costs(session)
-    models = await chosen(session)
+    summaries = await _summaries(session, namespace_id)
+    costs = await _costs(session, namespace_id)
     out: list[AgentOut] = []
     for agent in agents:
         runtime = runtimes.get(agent.runtime_type_id, "native")
@@ -170,14 +201,16 @@ async def list_agents(session: AsyncSession) -> list[AgentOut]:
                 else None,
                 executions=summaries.get(agent.id, ExecutionSummary()),
                 cost_usd=costs.get(agent.id, Decimal(0)),
-                model=models.get(agent.name),
+                deployment=await deployment_out(session, placed[agent.id])
+                if agent.id in placed
+                else None,
             )
         )
     return out
 
 
 async def recent_executions(
-    session: AsyncSession, agent: Agent, limit: int = 20
+    session: AsyncSession, agent: Agent, namespace_id: uuid.UUID, limit: int = 20
 ) -> list[ExecutionOut]:
     """The agent's latest Executions across revisions; attempt #1 and Outcome via outer joins."""
     rows = (
@@ -190,7 +223,7 @@ async def recent_executions(
                 & (ExecutionAttempt.attempt_no == 1),
             )
             .outerjoin(Outcome, Outcome.execution_id == Execution.id)
-            .where(AgentRevision.agent_id == agent.id)
+            .where(AgentRevision.agent_id == agent.id, Execution.namespace_id == namespace_id)
             .order_by(desc(Execution.created_at))
             .limit(limit)
         )

@@ -1,4 +1,5 @@
-# Yorath entry point (change model-endpoint): panel static files, /api → core, /v1 → model endpoint.
+# Yorath entry point (change model-endpoint): panel static files, /api → core, /v1 → model endpoint,
+# /api/v1/slots → the operations API of Deployment keys.
 # render-env.py picks the TLS mode from .env.local (YORATH_DOMAIN, YORATH_TLS_CERT, YORATH_HOSTNAME,
 # YORATH_TLS=off) and passes the site address and the tls directive here via environment variables.
 {
@@ -8,6 +9,12 @@
 
 {$YORATH_SITE::80} {
 	{$YORATH_TLS_DIRECTIVE}
+
+	# operations API for external workflows (decision 50): the core serves it at the same path;
+	# a more specific path than /api/*, so Caddy picks this block first
+	handle /api/v1/slots* {
+		reverse_proxy core:8000
+	}
 
 	# chat and endpoint SSE: flush_interval -1 sends chunks to the client immediately, unbuffered
 	handle_path /api/* {

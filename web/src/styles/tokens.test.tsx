@@ -30,6 +30,10 @@ const hue = (name: string) => {
   return (h * 60 + 360) % 360
 }
 
+test('a counter that asks for a decision is readable: white on the alert red', () => {
+  expect(contrast('--on-accent', '--badge-alert')).toBeGreaterThanOrEqual(4.5)
+})
+
 describe('brand colors', () => {
   test('the main button and the accent are the brand green', () => {
     expect(color('--accent')).toBe('#16875E')
@@ -48,6 +52,7 @@ describe('brand colors', () => {
 
 const TEXT: [string, string][] = [
   ['--on-accent', '--accent'],
+  ['--win-bg', '--warn-strong'],
   ['--chrome-text-strong', '--chrome-accent'],
   ['--accent-text', '--win-surface'],
   ['--accent-text', '--win-bg'],

@@ -76,13 +76,11 @@ VALID = """---
 name: document-assistant
 description: Answers questions about documents
 runtime: native
-model: local/default
 mode: delegated
-tools:
-  - search_docs
-  - ask_agent: [research-agent]
-data: [team-docs]
-max_data_class: confidential
+requires:
+  docs: {kind: data, operations: [search], max_class: confidential}
+  model: {kind: model}
+  research: {kind: agent, optional: true}
 triggers: [chat]
 x-a2a-skill: faq
 ---

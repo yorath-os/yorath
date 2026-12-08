@@ -57,6 +57,8 @@ class NodeSettings(BaseSettings):
     network: str = NETWORK
     deny_file: Path = Path("/var/lib/yorath-egress/yorath-deny.conf")
     egress_service: str = "egress"  # Compose service of the node proxy
+    # the network through which a Namespace gateway reaches the core and the world (decision 51)
+    gateway_uplink: str = "yorath_default"
     project: str = "yorath"
     # cluster worker node: its proxy log goes to the main node (on the main node the core reads it)
     ship_egress: bool = False
@@ -359,6 +361,9 @@ def _write_deny(addresses: list[str], docker: Docker, settings: NodeSettings) ->
 # ---- Docker SDK ------------------------------------------------------------------------------
 
 
+STOP_TIMEOUT_S = 30  # as `docker stop -t 30` before a backup (installer/yorath.sh)
+
+
 class DockerSdk:
     """``Docker`` implementation on the docker SDK (socket ``/var/run/docker.sock``)."""
 
@@ -434,6 +439,12 @@ class DockerSdk:
         return out
 
     def remove(self, container_id: str) -> None:
+        # SIGTERM and time to close the agent's sessions; a kill made Hermes pause the user's
+        # Telegram session as an unclean exit (field-fixes-0-7)
+        try:
+            self.api.stop(container_id, timeout=STOP_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — already stopped or gone: removing is what matters
+            log.info("container %s: stop before removal failed", container_id[:12])
         self.api.remove_container(container_id, force=True)
 
     def create(self, spec: dict[str, Any]) -> str:
@@ -469,6 +480,35 @@ class DockerSdk:
 
     def start(self, container_id: str) -> None:
         self.api.start(container_id)
+
+    # ---- Namespace gateways (ns_gateways.py) ----------------------------------------------------
+
+    def gateways(self) -> list[Container]:
+        found = self.client.containers.list(all=True, filters={"label": "yorath.ns-gateway"})
+        return [self._info(c) for c in found]
+
+    def ensure_network(self, name: str) -> None:
+        """An internal network: its containers have no route outside and no outside DNS."""
+        if not self.client.networks.list(names=[name]):
+            self.client.networks.create(name, driver="bridge", internal=True)
+
+    def create_gateway(self, spec: dict[str, Any]) -> str:
+        host = self.api.create_host_config(
+            binds={spec["volume"]: {"bind": spec["volume_dir"], "mode": "rw"}},
+            cap_drop=spec["cap_drop"], security_opt=spec["security_opt"],
+            mem_limit=spec["mem_limit"], restart_policy={"Name": "unless-stopped"},
+            log_config={"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}},
+        )  # fmt: skip
+        net = self.api.create_networking_config(
+            {spec["network"]: self.api.create_endpoint_config(aliases=spec["aliases"])}
+        )
+        created = self.api.create_container(
+            spec["image"], name=spec["name"], environment=spec["environment"],
+            labels=spec["labels"], host_config=host, networking_config=net, detach=True,
+        )  # fmt: skip
+        # the second network: the way to the core and to the real systems
+        self.api.connect_container_to_network(created["Id"], spec["uplink"])
+        return created["Id"]
 
     def remove_volume(self, name: str) -> None:
         import docker.errors
@@ -567,6 +607,13 @@ async def one_pass(
     reports = await asyncio.to_thread(reconcile, desired, docker, manifest, settings)
     await asyncio.to_thread(telegram_checks, desired, reports, checks)
     report: dict[str, Any] = {"instances": reports}
+    if "namespace_gateways" in desired:  # only the node that runs them is told about them
+        from yorath.runtime.connected import ns_gateways
+
+        report["namespace_gateways"] = await asyncio.to_thread(
+            ns_gateways.reconcile, desired["namespace_gateways"], docker, manifest,
+            settings.gateway_uplink,
+        )  # fmt: skip
     if (hardware := hardware_report(settings)) is not None:
         report["hardware"] = hardware
     if (host := host_report(settings)) is not None:

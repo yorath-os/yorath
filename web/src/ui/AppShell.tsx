@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
+import { countLabel } from '../format'
 import { Icon } from './Icon'
 import type { NavItem } from './types'
 import { PRODUCT, WORDMARK } from '../brand'
@@ -46,6 +47,7 @@ export function MenuBar(props: MenuBarProps) {
     <header className="a3-menubar">
       <span className="a3-menubar__logo" aria-label={PRODUCT}>
         <svg
+          xmlns="http://www.w3.org/2000/svg"
           className="a3-menubar__mark"
           viewBox="0 0 64 64"
           fill="none"
@@ -141,30 +143,50 @@ export interface SideNavProps {
 }
 
 export function SideNav({ items, activeId, onNavigate, footerItem, footer }: SideNavProps) {
+  // what the user opened or closed by hand; an item not in here is open while it or its sub-item is active
+  const [toggled, setToggled] = useState<Record<string, boolean>>({})
   const renderItem = (item: NavItem) => {
     const childActive = item.children?.some((c) => c.id === activeId) ?? false
     const active = item.id === activeId || childActive
+    const hasChildren = Boolean(item.children && item.children.length > 0)
+    const open = hasChildren && (toggled[item.id] ?? active)
+    const subId = `a3-nav-sub-${item.id}`
     return (
       <li key={item.id}>
-        <a
-          href={`#${item.id}`}
-          className={`a3-nav__item${active ? ' is-active' : ''}`}
-          aria-current={item.id === activeId ? 'page' : undefined}
-          title={item.label}
-          onClick={(e) => {
-            e.preventDefault()
-            onNavigate(item.id)
-          }}
-        >
-          <Icon name={item.icon} />
-          <span className="a3-nav__label">{item.label}</span>
-          {item.count !== undefined && item.count !== '' && (
-            <span className="a3-nav__count">{item.count}</span>
+        <div className={`a3-nav__row${active ? ' is-active' : ''}`}>
+          <a
+            href={`#${item.id}`}
+            className="a3-nav__item"
+            aria-current={item.id === activeId ? 'page' : undefined}
+            title={item.label}
+            onClick={(e) => {
+              e.preventDefault()
+              if (hasChildren) setToggled((t) => ({ ...t, [item.id]: true }))
+              onNavigate(item.id)
+            }}
+          >
+            <Icon name={item.icon} />
+            <span className="a3-nav__label">{item.label}</span>
+            {item.count !== undefined && item.count !== '' && (
+              <span className="a3-nav__count">{countLabel(item.count)}</span>
+            )}
+          </a>
+          {hasChildren && (
+            <button
+              type="button"
+              className={`a3-nav__toggle${open ? ' is-open' : ''}`}
+              aria-expanded={open}
+              aria-controls={subId}
+              aria-label={`${open ? 'Collapse' : 'Expand'}: ${item.label}`}
+              onClick={() => setToggled((t) => ({ ...t, [item.id]: !open }))}
+            >
+              <Icon name="chevron" size="sm" />
+            </button>
           )}
-        </a>
-        {item.children && item.children.length > 0 && (
-          <ul className="a3-nav__sub" aria-label={item.label}>
-            {item.children.map((c) => (
+        </div>
+        {hasChildren && open && (
+          <ul id={subId} className="a3-nav__sub" aria-label={item.label}>
+            {(item.children ?? []).map((c) => (
               <li key={c.id}>
                 <a
                   href={`#${c.id}`}
@@ -177,7 +199,7 @@ export function SideNav({ items, activeId, onNavigate, footerItem, footer }: Sid
                 >
                   <span className="a3-truncate">{c.label}</span>
                   {c.count !== undefined && c.count !== '' && (
-                    <span className="a3-nav__badge">{c.count}</span>
+                    <span className="a3-nav__badge">{countLabel(c.count)}</span>
                   )}
                 </a>
               </li>

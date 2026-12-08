@@ -14,7 +14,7 @@ Answer = Literal["ok", "invalid", "denied", "limit", "unreachable", "error"]
 
 # what each answer means, for the model (tool error), the wizard and the docs (field-fixes-0-7)
 REASONS: dict[str, str] = {
-    "invalid": "the Tavily key is invalid or revoked: set a new key in the setup wizard",
+    "invalid": "the Tavily key is invalid or revoked: set a new key in System → Configuration",
     "denied": (
         "Tavily refused this server's address (403) although the key is valid: the service may "
         "not serve the server's country. Search works once the server reaches Tavily from another "

@@ -9,6 +9,7 @@ from typing import Protocol
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from yorath.control.model import Secret
@@ -46,14 +47,20 @@ class DbSecretStore:
         return self._fernet
 
     async def put(self, name: str, value: str) -> None:
+        async with self._sessions() as session:
+            await self.stage_put(session, name, value)
+            await session.commit()
+
+    async def stage_put(self, session: AsyncSession, name: str, value: str) -> None:
+        """Write within the caller's transaction, serializing concurrent writes to this name."""
         token = self._f().encrypt(value.encode()).decode()
-        async with self._sessions() as s:
-            row = await s.scalar(select(Secret).where(Secret.name == name))
-            if row is None:
-                s.add(Secret(name=name, ciphertext=token))
-            else:
-                row.ciphertext, row.updated_at = token, utcnow()
-            await s.commit()
+        statement = insert(Secret).values(name=name, ciphertext=token)
+        await session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[Secret.name],
+                set_={"ciphertext": statement.excluded.ciphertext, "updated_at": utcnow()},
+            )
+        )
 
     async def get(self, name: str) -> str | None:
         f = self._f()
@@ -67,6 +74,12 @@ class DbSecretStore:
             raise SecretStoreUnavailable(
                 f"secret {name!r} is encrypted with a different key"
             ) from exc
+
+    async def stage_delete(self, session: AsyncSession, name: str) -> None:
+        """Delete within the caller's transaction."""
+        row = await session.scalar(select(Secret).where(Secret.name == name))
+        if row is not None:
+            await session.delete(row)
 
     async def delete(self, name: str) -> None:
         async with self._sessions() as s:

@@ -2,17 +2,12 @@
 name: document-assistant
 description: Answers questions about team documents and cites the sources
 runtime: native
-model: local/default
-models: [local/default, openrouter/default]
 mode: delegated
-tools:
-  - search_docs
-  - query_records
-  - ask_agent: [research-agent]
-data:
-  - team-docs
-  - hr-vacations
-max_data_class: confidential
+requires:
+  docs: {kind: data, operations: [search, read], max_class: confidential, optional: true}
+  records: {kind: data, operations: [query], max_class: confidential, optional: true}
+  model: {kind: model, max_class: confidential}
+  research: {kind: agent, optional: true}
 triggers: [chat]
 ---
 You are an assistant for internal documents. To answer, first look up the facts with a tool:

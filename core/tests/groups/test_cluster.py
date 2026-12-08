@@ -6,13 +6,16 @@ the channel was checked on a lab setup of real nodes.
 
 import asyncio
 import json
+import os
+import sys
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from tests.fixtures.corpus import AGENTS_DIR
 from tests.fixtures.world import seed_chat
@@ -79,6 +82,17 @@ async def new_token(w) -> str:
     return (await w.owner.post("/cluster/tokens")).json()["token"]
 
 
+async def migrate(database_url, operation, revision):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "alembic", operation, revision,
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        env={**os.environ, "YORATH_DATABASE_URL": database_url},
+    )  # fmt: skip
+    output, _ = await process.communicate()
+    assert process.returncode == 0, output.decode()
+
+
 async def joined(
     w, name: str = "node-2", key: str = KEY_2, approve: bool = True, gpu: int = 0
 ) -> dict:
@@ -137,6 +151,76 @@ async def test_two_simultaneous_joins_with_one_token_make_one_node(world, sessio
     assert len(workers) == 1
 
 
+async def test_legacy_revoked_pending_worker_can_rejoin_after_upgrade(world, session, database_url):
+    await migrate(database_url, "downgrade", "0006_key_models")
+    # the current core writes the journal with a Namespace (0008): the 0006 schema gets only that
+    # column for the legacy steps, the rest of it is as 0006 left it
+    await session.execute(text("alter table audit_events add column namespace_id uuid"))
+    await session.commit()
+    try:
+        first_token = await new_token(world)
+        original = await world.anon.post(
+            "/cluster/join", json=join_body(first_token, "node-2", KEY_2)
+        )
+        assert original.status_code == 200, original.text
+        first = original.json()
+        assert (await world.owner.post("/cluster/nodes/node-2/revoke")).status_code == 200
+    finally:
+        await session.execute(text("alter table audit_events drop column namespace_id"))
+        await session.commit()
+        await migrate(database_url, "upgrade", "head")
+    used = await world.anon.post("/cluster/join", json=join_body(first_token, "node-2", KEY_3))
+    assert used.status_code == 403 and used.json()["detail"]["code"] == "join_token_used"
+    replacement_token = await new_token(world)
+    for old_key in (KEY_2, "A" * 42 + "B="):  # same key with different Base64 padding bits
+        stale_key = await world.anon.post(
+            "/cluster/join", json=join_body(replacement_token, "node-2", old_key)
+        )
+        assert stale_key.status_code == 409
+        assert stale_key.json()["detail"]["code"] == "node_key_in_use"
+    replacement = await world.anon.post(
+        "/cluster/join", json=join_body(replacement_token, "node-2", KEY_3)
+    )
+    assert replacement.status_code == 200, replacement.text
+    second = replacement.json()
+    assert second["status"] == "pending"
+    assert second["node_id"] != first["node_id"]
+    assert (first["overlay_ip"], second["overlay_ip"]) == ("10.88.0.2", "10.88.0.3")
+
+    old_action = await world.owner.post(f"/cluster/nodes/by-id/{first['node_id']}/approve")
+    assert old_action.status_code == 409 and old_action.json()["detail"]["code"] == "node_revoked"
+    nodes = (await world.owner.get("/cluster/nodes")).json()
+    assert [(n["id"], n["status"]) for n in nodes if n["name"] == "node-2"] == [
+        (first["node_id"], "revoked"), (second["node_id"], "pending")
+    ]  # fmt: skip
+
+    async with world.client(first["node_token"]) as old, world.client(second["node_token"]) as new:
+        report = {"instances": []}
+        assert (await old.get("/node/desired")).status_code == 401
+        assert (await old.post("/node/report", json=report)).status_code == 401
+        assert (await new.get("/node/desired")).status_code == 403
+        assert (await world.owner.post("/cluster/nodes/node-2/approve")).status_code == 200
+        assert (await new.get("/node/desired")).status_code == 200
+        assert (await new.post("/node/report", json=report)).status_code == 204
+        assert (await old.post("/node/report", json=report)).status_code == 401
+
+    peers = world.peers.read_text()
+    assert f"PublicKey = {KEY_3}\nAllowedIPs = 10.88.0.3/32" in peers
+    assert KEY_2 not in peers
+    events = (await session.scalars(select(AuditEvent).order_by(AuditEvent.id))).all()
+    lifecycle = {
+        AuditEventType.NODE_JOINED,
+        AuditEventType.NODE_REVOKED,
+        AuditEventType.NODE_APPROVED,
+    }
+    assert [(e.event_type, e.details["node_id"]) for e in events if e.event_type in lifecycle] == [
+        (AuditEventType.NODE_JOINED, first["node_id"]),
+        (AuditEventType.NODE_REVOKED, first["node_id"]),
+        (AuditEventType.NODE_JOINED, second["node_id"]),
+        (AuditEventType.NODE_APPROVED, second["node_id"]),
+    ]  # fmt: skip
+
+
 async def test_a_refusal_after_the_claim_leaves_the_token_free(world, session):
     await joined(world, "node-2", KEY_2)
     token = await new_token(world)
@@ -144,6 +228,28 @@ async def test_a_refusal_after_the_claim_leaves_the_token_free(world, session):
     assert taken.status_code == 409 and taken.json()["detail"]["code"] == "node_exists"
     r = await world.anon.post("/cluster/join", json=join_body(token, "node-3", KEY_3))
     assert r.status_code == 200, r.text  # the same token joins under another name
+
+
+async def test_competing_joins_for_a_reused_name_leave_the_losing_token_available(world):
+    await joined(world, approve=False)
+    assert (await world.owner.post("/cluster/nodes/node-2/revoke")).status_code == 200
+    tokens = [await new_token(world), await new_token(world)]
+    keys = [KEY_3, KEY_4]
+    results = await asyncio.gather(*(
+        world.anon.post("/cluster/join", json=join_body(token, "node-2", key))
+        for token, key in zip(tokens, keys, strict=True)
+    ))  # fmt: skip
+    assert sorted(r.status_code for r in results) == [200, 409]
+    loser = next(i for i, r in enumerate(results) if r.status_code == 409)
+    assert results[loser].json()["detail"]["code"] == "node_exists"
+    another = await world.anon.post(
+        "/cluster/join", json=join_body(tokens[loser], "node-3", keys[loser])
+    )
+    assert another.status_code == 200, another.text
+    nodes = (await world.owner.get("/cluster/nodes")).json()
+    assert [(n["name"], n["status"]) for n in nodes] == [
+        ("main", "active"), ("node-2", "revoked"), ("node-2", "pending"), ("node-3", "pending")
+    ]  # fmt: skip
 
 
 async def test_expired_and_unknown_tokens(world, session):
@@ -198,6 +304,52 @@ async def test_revoked_node_loses_token_peer_and_agents(world, session, backends
     assert backends.connected == []
     for c in (node, user):
         await c.aclose()
+
+
+async def test_rejoined_nodes_keep_class_limits_without_the_revoked_nodes_agents(world):
+    old = await joined(world, gpu=1)
+    r = await world.owner.put("/cluster/nodes/node-2/classes", json={"classes": ["public"]})
+    assert r.status_code == 200
+    r = await world.owner.post("/agents/connected/openclaw", json={"node": "node-2"})
+    assert r.status_code == 200, r.text
+    assert (await world.owner.post("/cluster/nodes/node-2/revoke")).status_code == 200
+
+    new = await joined(world, key=KEY_3, gpu=1)
+    nodes = (await world.owner.get("/cluster/nodes")).json()
+    current = next(n for n in nodes if n["id"] == new["node_id"])
+    assert current["allowed_data_classes"] == ["public"]
+    async with world.client(new["node_token"]) as worker:
+        desired = await worker.get("/node/desired")
+        assert desired.status_code == 200 and desired.json()["agents"] == []
+    agents = (await world.owner.get("/agents/connected")).json()
+    assert next(a for a in agents if a["name"] == "openclaw")["node_id"] == old["node_id"]
+
+    current_models = (await world.owner.get("/cluster/models")).json()["servers"]
+    assert [(s["node_id"], s["server"]) for s in current_models if s["node"] == "node-2"] == [
+        (new["node_id"], "gpu0")
+    ]
+    history = (await world.owner.get("/cluster/models?include_revoked=true")).json()["servers"]
+    assert {(s["node_id"], s["node_status"]) for s in history if s["node"] == "node-2"} == {
+        (old["node_id"], "revoked"),
+        (new["node_id"], "active"),
+    }
+
+
+async def test_revocation_reports_peer_file_failure_and_can_retry_by_id(world, tmp_path):
+    worker = await joined(world)
+    assert KEY_2 in world.peers.read_text()
+    bad_dir = tmp_path / "not-a-directory"
+    bad_dir.touch()
+    world.app.state.settings.cluster_dir = bad_dir
+    path = f"/cluster/nodes/by-id/{worker['node_id']}/revoke"
+    failed = await world.owner.post(path)
+    assert failed.status_code == 503 and failed.json()["detail"]["code"] == "node_peer_sync_failed"
+    async with world.client(worker["node_token"]) as old:
+        assert (await old.get("/node/desired")).status_code == 401
+    world.app.state.settings.cluster_dir = world.peers.parent
+    retried = await world.owner.post(path)
+    assert retried.status_code == 200 and retried.json()["status"] == "revoked"
+    assert KEY_2 not in world.peers.read_text()
 
 
 @pytest.mark.covers("INV-CLU-2")

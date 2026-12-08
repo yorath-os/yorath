@@ -2,13 +2,10 @@
 name: research-agent
 description: Finds answers in open sources on the internet and cites links
 runtime: native
-model: local/default
-models: [local/default, openrouter/default]
 mode: delegated
-tools:
-  - web_search
-data: []
-max_data_class: internal
+requires:
+  model: {kind: model, max_class: internal}
+  web: {kind: tool, operations: [web_search]}
 triggers: [chat]
 ---
 You are a research assistant. To answer, first look up the facts with the web_search tool:

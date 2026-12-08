@@ -3,21 +3,21 @@
 Formats: ``chat/completions`` and ``responses`` (Codex). Each call is an Execution of the built-in
 ``model-api`` agent (``hosting: external``) on behalf of the key owner: the same PDP, token
 accounting
-and cost as for agents, and a journal without the request and answer text. Only the models of the
-``model-api`` card are available.
+and cost as for agents, and a journal without the request and answer text. Only the models bound to
+the ``model`` slot of the ``model-api`` Deployment are available, or the models of the key.
 
 A key narrowed to an agent (change agent-api) calls only ``agent/<name>`` through
 ``chat/completions``: an Execution of that agent with its loop, tools and rights.
 
 A connected agent key (``scope: agent_self``, change connected-agents) is for model calls by the
 agent itself: an Execution of that agent (actor is its service account, effective principal the
-owner),
-models from its card. ``agent/<name>`` of a connected agent goes to its container endpoint.
+owner), models from its Deployment's ``model`` slot. ``agent/<name>`` of a connected agent goes to
+its container endpoint.
 """
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -26,11 +26,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yorath import PRODUCT_NAME
-from yorath.control.cluster.placements import card_allows
+from yorath.control.deployments.bindings import model_allows
+from yorath.control.deployments.service import bindings_of
 from yorath.control.identity.api_keys import AgentNotCallable, api_agent, key_models, resolve_key
 from yorath.control.identity.deps import Db
 from yorath.control.journal import ControlLevel
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     ApiKey,
     ExecutionStatus,
@@ -39,10 +41,11 @@ from yorath.control.model import (
     ServiceAccount,
     User,
 )
+from yorath.enforcement.gateway import boundary, responses
 from yorath.enforcement.gateway import openai_format as fmt
-from yorath.enforcement.gateway import responses
 from yorath.enforcement.gateway.context import ExecutionContext, finish, load_agent, open_context
 from yorath.enforcement.gateway.errors import QUEUE_STATUS, GatewayDenied, GatewayError
+from yorath.enforcement.namespaces import granted_model_ids
 from yorath.runtime.agent_api import PREFIX, AgentResult, BadMessages, run_agent, split_messages
 from yorath.runtime.chat.router import chat_deps
 from yorath.runtime.connected.invoke import run_connected
@@ -73,6 +76,9 @@ async def _key(request: Request, db: Db) -> tuple[User, ApiKey]:
         raise EndpointError(
             401, "invalid_api_key", "a valid API key is required (Authorization: Bearer)"
         )
+    code = await boundary.refusal(request, db, found[1].namespace_id, api_key=found[1].prefix)
+    if code is not None:
+        raise EndpointError(403, code, boundary.DETAILS[code])
     return found
 
 
@@ -89,28 +95,46 @@ async def _user(request: Request, db: Db) -> tuple[User, ApiKey]:
     return user, key
 
 
+async def _models(db: Db, key: ApiKey, agent: Agent, deployment: Any, card: Any) -> list[str]:
+    """The models of the call: the binding of the agent's ``model`` slot; for ``model-api`` the
+    models of the key replace it (field-fixes-0-7)."""
+    bound = (await bindings_of(db, deployment, card)).models
+    if key.scope == SELF or agent.name != AGENT:
+        return bound
+    return await key_models(db, key, bound)
+
+
 async def _agent(request: Request, db: Db, key: ApiKey | None = None):
     """Whose Execution a model call becomes: ``model-api`` or the connected agent of its key."""
     try:
         if key is not None and key.scope == SELF:
             name = await db.scalar(select(Agent.name).where(Agent.id == key.agent_id))
             return await load_agent(
-                db, name or "", request.app.state.settings.agents_dir, allow_disabled=True
-            )
-        agent, revision, card, body = await load_agent(
-            db, AGENT, request.app.state.settings.agents_dir
-        )
-        if key is not None:  # the key's models replace the endpoint card's (field-fixes-0-7)
-            card = card.model_copy(update={"models": await key_models(db, key, card.models)})
-        return agent, revision, card, body
+                db, name or "", request.app.state.settings.agents_dir, key.namespace_id,
+                allow_disabled=True,
+            )  # fmt: skip
+        namespace_id = key.namespace_id if key is not None else DEFAULT_NAMESPACE_ID
+        return await load_agent(db, AGENT, request.app.state.settings.agents_dir, namespace_id)
     except GatewayError as exc:
         raise EndpointError(
             403 if exc.code == "agent_disabled" else 503, exc.code, str(exc)
         ) from exc
 
 
+def _deployment_key(request: Request) -> bool:
+    """A Deployment key (decision 50) opens only ``/v1/models`` and ``/v1/chat/completions``."""
+    from yorath.control.deployments.keys import KEY_PREFIX
+
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and token.strip().startswith(KEY_PREFIX)
+
+
 @router.get("/models")
 async def list_models(request: Request, db: Db):
+    if _deployment_key(request):
+        from yorath.enforcement.gateway.external import deployment_models
+
+        return await deployment_models(request, db)
     try:
         _, key = await _key(request, db)
         if key.agent_id is not None and key.scope != SELF:
@@ -126,7 +150,8 @@ async def list_models(request: Request, db: Db):
                     }
                 ],
             }
-        _, _, card, _ = await _agent(request, db, key)
+        agent, _, card, _, deployment = await _agent(request, db, key)
+        models = await _models(db, key, agent, deployment, card)
     except AgentNotCallable as exc:
         return fmt.error(403, exc.code, str(exc))
     except EndpointError as exc:
@@ -134,7 +159,8 @@ async def list_models(request: Request, db: Db):
     enabled = await db.scalars(
         select(ModelResource).where(ModelResource.enabled.is_(True)).order_by(ModelResource.name)
     )
-    rows = [m for m in enabled.all() if card_allows(card.models, m.name)]
+    granted = await granted_model_ids(db, key.namespace_id)  # the key's Namespace
+    rows = [m for m in enabled.all() if m.id in granted and model_allows(models, m.name)]
     return {
         "object": "list",
         "data": [
@@ -187,7 +213,7 @@ def _close_later(
 Outcome = Callable[[Any], tuple[ExecutionStatus, str | None] | None]
 
 
-async def _relay(
+async def relay(
     request: Request,
     ctx: ExecutionContext,
     source: AsyncGenerator[Any],
@@ -195,6 +221,7 @@ async def _relay(
     *,
     last: Callable[[Any], bool],
     outcome: Outcome = lambda _: None,
+    close: Callable[[ExecutionStatus, str | None], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[Any]:
     """Gateway or agent stream for the client answer; a separate core task reads it.
 
@@ -235,7 +262,10 @@ async def _relay(
         settled = True
         try:
             await session.close()
-            await _close(request, ctx, status, error)
+            if close is not None:  # a step of an external run: the run stays open
+                await close(status, error)
+            else:
+                await _close(request, ctx, status, error)
         finally:
             queue.put_nowait(end)
 
@@ -256,7 +286,7 @@ async def _relay(
             producer.cancel()  # the client left mid-answer: the model is no longer needed
 
 
-_SSE = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 async def _start(
@@ -270,7 +300,7 @@ async def _start(
     """
     try:
         user, key = await _user(request, db)
-        agent, revision, card, body = await _agent(request, db, key)
+        agent, revision, card, body, deployment = await _agent(request, db, key)
     except EndpointError as exc:
         return exc.response()
     actor = user
@@ -278,15 +308,23 @@ async def _start(
         key.scope == SELF
     ):  # the agent calls the model itself: it is the actor, the key owner is accountable
         actor = (
-            await db.scalar(select(ServiceAccount).where(ServiceAccount.agent_id == agent.id))
+            await db.scalar(
+                select(ServiceAccount).where(
+                    ServiceAccount.agent_id == agent.id, ServiceAccount.deployment_id.is_(None)
+                )
+            )
             or user
         )
-    ctx = await open_context(
-        db, request.app.state.journal, agent=agent, revision=revision, card=card, body=body,
-        actor=actor, effective_principal=user, trigger=ExecutionTrigger.API,
-        control_level=ControlLevel.GATEWAY, api_key=key,
-    )  # fmt: skip
+    try:
+        ctx = await open_context(
+            db, request.app.state.journal, agent=agent, revision=revision, card=card, body=body,
+            deployment=deployment, actor=actor, effective_principal=user,
+            trigger=ExecutionTrigger.API, control_level=ControlLevel.GATEWAY, api_key=key,
+        )  # fmt: skip
+    except GatewayError as exc:  # not a member of the Namespace, or a degraded Deployment
+        return fmt.error(403, exc.code, str(exc))
     ctx.record_content = False
+    ctx.bindings = ctx.bindings.with_models(await _models(db, key, agent, deployment, card))
     if not agent.enabled:  # disabled agent: denied before the model, but recorded in the journal
         await _close(request, ctx, ExecutionStatus.DENIED, "agent_disabled")
         return fmt.error(403, "agent_disabled", f"agent {agent.name} is disabled by the owner")
@@ -309,10 +347,10 @@ async def _start(
     except asyncio.CancelledError:
         _close_later(request, ctx, chunks, own)
         raise
-    return ctx, _with_first(first, chunks), own
+    return ctx, with_first(first, chunks), own
 
 
-async def _with_first(
+async def with_first(
     first: ChatChunk, rest: AsyncGenerator[ChatChunk]
 ) -> AsyncGenerator[ChatChunk]:
     """The first piece is already read so a denial comes before 200; the rest is as it was."""
@@ -324,19 +362,23 @@ async def _with_first(
         await rest.aclose()
 
 
-def _model_relay(request: Request, ctx: ExecutionContext, chunks, own) -> AsyncGenerator[ChatChunk]:
-    return _relay(request, ctx, chunks, own, last=lambda c: c.done)
+def _modelrelay(request: Request, ctx: ExecutionContext, chunks, own) -> AsyncGenerator[ChatChunk]:
+    return relay(request, ctx, chunks, own, last=lambda c: c.done)
 
 
 @router.post("/chat/completions")
 async def chat_completions(data: fmt.CompletionIn, request: Request, db: Db):
+    if _deployment_key(request):
+        from yorath.enforcement.gateway.external import deployment_chat
+
+        return await deployment_chat(data, request, db)
     if data.model.startswith(PREFIX):
         return await _call_agent(data, request, db)
     started = await _start(request, db, fmt.chat_request(data))
     if isinstance(started, JSONResponse):
         return started
     ctx, chunks, own = started
-    relay = _model_relay(request, ctx, chunks, own)
+    relay = _modelrelay(request, ctx, chunks, own)
     envelope = {
         "id": f"chatcmpl-{ctx.execution_id}",
         "created": int(time.time()),
@@ -357,7 +399,7 @@ async def chat_completions(data: fmt.CompletionIn, request: Request, db: Db):
             yield fmt.line({"error": {"code": exc.code, "message": str(exc)}})
         yield b"data: [DONE]\n\n"
 
-    return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE)
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.post("/responses")
@@ -367,7 +409,7 @@ async def create_response(data: responses.ResponsesIn, request: Request, db: Db)
     if isinstance(started, JSONResponse):
         return started
     ctx, chunks, own = started
-    relay = _model_relay(request, ctx, chunks, own)
+    relay = _modelrelay(request, ctx, chunks, own)
     response_id = f"resp_{ctx.execution_id.hex}"
     if not data.stream:
         try:
@@ -383,7 +425,7 @@ async def create_response(data: responses.ResponsesIn, request: Request, db: Db)
         ):
             yield part
 
-    return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE)
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 async def _call_agent(data: fmt.CompletionIn, request: Request, db: Db):
@@ -411,8 +453,8 @@ async def _call_agent(data: fmt.CompletionIn, request: Request, db: Db):
     except BadMessages as exc:
         return fmt.error(400, "invalid_request", str(exc))
     try:
-        agent, revision, card, body = await load_agent(
-            db, name, request.app.state.settings.agents_dir
+        agent, revision, card, body, deployment = await load_agent(
+            db, name, request.app.state.settings.agents_dir, key.namespace_id
         )
     except GatewayError as exc:
         return fmt.error(503, exc.code, str(exc))
@@ -420,11 +462,15 @@ async def _call_agent(data: fmt.CompletionIn, request: Request, db: Db):
         return fmt.error(
             403, "agent_not_callable", f"agent {name} does not run on the {PRODUCT_NAME} loop"
         )
-    ctx = await open_context(
-        db, request.app.state.journal, agent=agent, revision=revision, card=card, body=body,
-        actor=user, effective_principal=user, trigger=ExecutionTrigger.API, api_key=key,
-        control_level=ControlLevel.GATEWAY if spec else ControlLevel.TOOL,
-    )  # fmt: skip
+    try:
+        ctx = await open_context(
+            db, request.app.state.journal, agent=agent, revision=revision, card=card, body=body,
+            deployment=deployment, actor=user, effective_principal=user,
+            trigger=ExecutionTrigger.API, api_key=key,
+            control_level=ControlLevel.GATEWAY if spec else ControlLevel.TOOL,
+        )  # fmt: skip
+    except GatewayError as exc:  # the key holder is not a member of the Namespace
+        return fmt.error(403, exc.code, str(exc))
     request.app.state.contexts.add(ctx)
     own = request.app.state.sessions()
     result = AgentResult()
@@ -443,7 +489,7 @@ async def _call_agent(data: fmt.CompletionIn, request: Request, db: Db):
         )
     else:
         produce = run_agent(ctx, own, chat_deps(request), task, history)
-    parts = _relay(
+    parts = relay(
         request, ctx, produce, own,
         last=lambda part: isinstance(part, AgentResult), outcome=outcome,
     )  # fmt: skip
@@ -504,7 +550,7 @@ async def _call_agent(data: fmt.CompletionIn, request: Request, db: Db):
             yield fmt.line({"error": {"code": result.code, "message": result.error}})
         yield b"data: [DONE]\n\n"
 
-    return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE)
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 def _usage(ctx: ExecutionContext) -> dict[str, int]:

@@ -72,7 +72,7 @@ async def run_agent(
 ) -> AsyncGenerator[str | AgentResult]:
     """Pieces of the answer text, ending with exactly one ``AgentResult``. The Outcome is written
     here."""
-    window = await context_window(session, ctx.card.model, deps.num_ctx)
+    window = await context_window(session, ctx.bindings.default_model or "", deps.num_ctx)
     loop_deps = LoopDeps(tools=deps.tools, models=deps.models, settings=deps.loop, num_ctx=window)
     result, streamed = AgentResult(), ""
     try:
@@ -80,6 +80,7 @@ async def run_agent(
             ctx.execution_id,
             f"execution {ctx.agent.name}",
             SpanKind.EXECUTION,
+            namespace_id=ctx.namespace_id,
             attempt_id=ctx.attempt.id,
             agent_id=ctx.agent.id,
             attributes=agent_attributes(ctx.agent.name),

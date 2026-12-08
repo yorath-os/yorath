@@ -13,6 +13,7 @@ from yorath.control.data.parsers import CONTENT_TYPES, ParseError, extension, pa
 from yorath.control.data.schemas import AssetCreate, AssetUpdate
 from yorath.control.journal import AuditEventType, Journal
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     AssetKind,
     DataAsset,
     DataClass,
@@ -38,10 +39,19 @@ class DataError(Exception):
         self.extra = extra
 
 
-async def create_asset(session: AsyncSession, data: AssetCreate, owner: User | None) -> DataAsset:
-    if await session.scalar(select(DataAsset).where(DataAsset.name == data.name)):
+async def create_asset(
+    session: AsyncSession, data: AssetCreate, owner: User | None, namespace_id: uuid.UUID
+) -> DataAsset:
+    """A source of the Namespace: its name is unique inside the Namespace only."""
+    taken = await session.scalar(
+        select(DataAsset.id).where(
+            DataAsset.namespace_id == namespace_id, DataAsset.name == data.name
+        )
+    )
+    if taken:
         raise DataError("name_taken", "a source with this name already exists")
     asset = DataAsset(
+        namespace_id=namespace_id,
         name=data.name,
         kind=data.kind,
         description=data.description,
@@ -51,6 +61,11 @@ async def create_asset(session: AsyncSession, data: AssetCreate, owner: User | N
     )
     session.add(asset)
     await session.commit()
+    # a built-in Deployment of default may name it in agents/deployments.yaml (team-docs,
+    # hr-vacations)
+    from yorath.control.deployments.builtin import fill_distribution
+
+    await fill_distribution(session)
     return asset
 
 
@@ -61,17 +76,30 @@ async def update_asset(session: AsyncSession, asset: DataAsset, data: AssetUpdat
     for key, value in changes.items():
         setattr(asset, key, value)
     await session.commit()
+    if {"enabled", "data_class"} & set(changes):
+        # a Deployment bound to the source here or through a grant is checked again
+        from yorath.control.deployments.service import recheck
+
+        await recheck(session)
     return asset
 
 
 async def ensure_default_asset(session: AsyncSession, owner: User) -> DataAsset:
-    existing = await session.scalar(select(DataAsset).where(DataAsset.name == DEFAULT_ASSET.name))
-    return existing or await create_asset(session, DEFAULT_ASSET, owner)
+    """``team-docs`` of Namespace ``default``: the built-in agents name it in their headers."""
+    existing = await session.scalar(
+        select(DataAsset).where(
+            DataAsset.namespace_id == DEFAULT_NAMESPACE_ID, DataAsset.name == DEFAULT_ASSET.name
+        )
+    )
+    return existing or await create_asset(session, DEFAULT_ASSET, owner, DEFAULT_NAMESPACE_ID)
 
 
-async def document_counts(session: AsyncSession) -> dict[uuid.UUID, int]:
+async def document_counts(session: AsyncSession, namespace_id: uuid.UUID) -> dict[uuid.UUID, int]:
     rows = await session.execute(
-        select(Document.asset_id, func.count()).group_by(Document.asset_id)
+        select(Document.asset_id, func.count())
+        .join(DataAsset, DataAsset.id == Document.asset_id)
+        .where(DataAsset.namespace_id == namespace_id)
+        .group_by(Document.asset_id)
     )
     return {asset_id: count for asset_id, count in rows.all()}
 
@@ -79,9 +107,12 @@ async def document_counts(session: AsyncSession) -> dict[uuid.UUID, int]:
 REQUIRED_COLUMNS = ("employee_id", "full_name", "department", "manager_id")
 
 
-async def record_counts(session: AsyncSession) -> dict[uuid.UUID, int]:
+async def record_counts(session: AsyncSession, namespace_id: uuid.UUID) -> dict[uuid.UUID, int]:
     rows = await session.execute(
-        select(DataRecord.asset_id, func.count()).group_by(DataRecord.asset_id)
+        select(DataRecord.asset_id, func.count())
+        .join(DataAsset, DataAsset.id == DataRecord.asset_id)
+        .where(DataAsset.namespace_id == namespace_id)
+        .group_by(DataRecord.asset_id)
     )
     return {asset_id: count for asset_id, count in rows.all()}
 
@@ -131,6 +162,7 @@ async def upload_records(
     if journal:
         await journal.audit(
             AuditEventType.DOCUMENT_UPLOADED,
+            namespace_id=asset.namespace_id,
             actor_principal_id=actor.id,
             data_asset_id=asset.id,
             data_class=asset.data_class,
@@ -201,6 +233,7 @@ async def upload_document(
     if journal:
         await journal.audit(
             AuditEventType.DOCUMENT_UPLOADED,
+            namespace_id=asset.namespace_id,
             actor_principal_id=actor.id,
             data_asset_id=asset.id,
             data_class=cls,
@@ -221,6 +254,7 @@ async def delete_document(
     *,
     actor: User,
     documents_dir: Path,
+    namespace_id: uuid.UUID,
 ) -> None:
     path = _file_path(documents_dir, doc.id, doc.filename)
     path.unlink(missing_ok=True)
@@ -231,6 +265,7 @@ async def delete_document(
     if journal:
         await journal.audit(
             AuditEventType.DOCUMENT_DELETED,
+            namespace_id=namespace_id,
             actor_principal_id=actor.id,
             data_asset_id=asset_id,
             data_class=cls,

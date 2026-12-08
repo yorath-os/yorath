@@ -103,15 +103,31 @@ button.a3-menubar__item:hover { background: var(--chrome-hover); }
   background: var(--chrome-sidebar-bg);
   border-inline-end: var(--size-border) solid var(--chrome-border);
   color: var(--chrome-text-muted);
+  /* the menu stays in view while the page scrolls and scrolls by itself when it is taller than the window */
+  position: sticky; inset-block-start: 0; align-self: flex-start;
+  block-size: 100vh; block-size: 100dvh;
 }
 .a3-nav { display: flex; flex-direction: column; gap: var(--space-1); }
+.a3-sidenav > .a3-nav { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; }
+.a3-nav > li { flex: none; }
+.a3-nav__row { display: flex; align-items: center; border-radius: var(--radius-md); }
+.a3-nav__row:hover { background: var(--chrome-hover); color: var(--chrome-text-strong); }
+.a3-nav__row.is-active { background: var(--chrome-active); color: var(--chrome-text-strong); }
 .a3-nav__item {
+  flex: 1; min-inline-size: 0;
   display: flex; align-items: center; gap: var(--space-5);
   min-block-size: var(--size-nav-item); padding-inline: var(--space-5);
   border-radius: var(--radius-md); font-size: var(--font-size-md);
 }
-.a3-nav__item:hover { background: var(--chrome-hover); color: var(--chrome-text-strong); }
-.a3-nav__item.is-active { background: var(--chrome-active); color: var(--chrome-text-strong); }
+.a3-nav__toggle {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  inline-size: var(--size-nav-item); block-size: var(--size-nav-item);
+  border: 0; border-radius: var(--radius-md); background: transparent; color: inherit; cursor: pointer;
+}
+.a3-nav__toggle:hover { background: var(--chrome-hover); }
+.a3-nav__toggle .a3-icon { transition: transform 120ms ease; }
+.a3-nav__toggle.is-open .a3-icon { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .a3-nav__toggle .a3-icon { transition: none; } }
 .a3-nav__label { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .a3-nav__count { font-size: var(--font-size-xs); color: var(--chrome-text-dim); }
 .a3-nav__sub {
@@ -251,8 +267,16 @@ button.a3-menubar__item:hover { background: var(--chrome-hover); }
   font-size: var(--font-size-sm); font-weight: var(--font-weight-semibold); cursor: pointer; white-space: nowrap;
 }
 .a3-segmented button:last-child { border-inline-end: 0; }
-.a3-segmented--dark button.is-active { background: var(--win-text); color: var(--on-accent); }
-.a3-segmented--confidential button.is-active { background: var(--warn-strong); color: var(--on-accent); }
+.a3-segmented [role='tab'] { display: inline-flex; align-items: center; }
+.a3-tab-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-inline-size: var(--size-badge); block-size: var(--size-badge); padding-inline: var(--space-2);
+  margin-inline-start: var(--space-3);
+  border-radius: var(--radius-pill); background: var(--badge-alert); color: var(--on-accent);
+  font-size: var(--font-size-2xs); font-weight: var(--font-weight-bold); line-height: 1;
+}
+.a3-segmented--dark button.is-active { background: var(--accent); color: var(--on-accent); }
+.a3-segmented--confidential button.is-active { background: var(--warn-strong); color: var(--win-bg); }
 
 .a3-filter-chip {
   display: inline-flex; align-items: center; gap: var(--space-3); max-inline-size: 100%;
@@ -410,6 +434,11 @@ button.a3-chip { cursor: pointer; }
 .a3-ranked li { display: flex; justify-content: space-between; gap: var(--space-5); padding-block: var(--space-3); border-block-start: var(--size-border) solid var(--win-divider); font-size: var(--font-size-sm); }
 .a3-ranked b { font-weight: var(--font-weight-semibold); }
 
+/* a code block with its copy button in the top right corner */
+.a3-code-block { position: relative; }
+.a3-code-block > .a3-code { padding-inline-end: calc(var(--space-8) + 5.5rem); }
+.a3-code-copy { position: absolute; inset-block-start: var(--space-3); inset-inline-end: var(--space-3); display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--win-border); border-radius: var(--radius-md); background: var(--win-fill); color: var(--code-text); font-size: var(--font-size-xs); cursor: pointer; opacity: .8; }
+.a3-code-copy:hover, .a3-code-copy:focus-visible { opacity: 1; background: var(--win-fill-strong); }
 .a3-code { margin: 0; padding: var(--space-7) var(--space-8); border-radius: var(--radius-lg); background: var(--code-bg); color: var(--code-text); font-family: var(--font-mono); font-size: var(--font-size-xs); line-height: var(--line-height-relaxed); white-space: pre; overflow-x: auto; }
 .a3-code__key { color: var(--code-key); }
 
@@ -477,7 +506,7 @@ button.a3-chip { cursor: pointer; }
 .a3-catalog { display: flex; flex-direction: column; gap: var(--space-5); }
 .a3-catalog__cats { display: flex; flex-wrap: wrap; gap: var(--space-3); }
 .a3-cat { min-block-size: var(--size-control-xs); padding-inline: var(--space-5); border: var(--size-border) solid var(--win-border-strong); border-radius: var(--radius-pill); background: var(--win-surface); font-size: var(--font-size-xs); font-weight: var(--font-weight-semibold); cursor: pointer; }
-.a3-cat.is-active { background: var(--win-text); border-color: var(--win-text); color: var(--on-accent); }
+.a3-cat.is-active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .a3-catalog__list li { display: flex; align-items: center; gap: var(--space-5); padding-block: var(--space-5); border-block-start: var(--size-border) solid var(--win-divider-subtle); }
 .a3-catalog__list li:first-child { border-block-start: 0; }
 .a3-catalog__text { flex: 1; min-inline-size: 0; }
@@ -554,7 +583,7 @@ button.a3-chip { cursor: pointer; }
 .a3-identity { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); padding: var(--space-7) var(--space-8); border: var(--size-border) solid var(--win-border); border-radius: var(--radius-lg); background: var(--win-surface); font-size: var(--font-size-md); line-height: var(--line-height-normal); }
 .a3-identity > span:last-child { flex: 1 1 var(--basis-lg); min-inline-size: 0; }
 .a3-identity small { display: block; font-size: var(--font-size-xs); color: var(--win-text-muted); }
-.a3-identity__mark { inline-size: var(--size-avatar); block-size: var(--size-avatar); display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-lg); background: var(--win-text); color: var(--on-accent); font-size: var(--font-size-xs); }
+.a3-identity__mark { inline-size: var(--size-avatar); block-size: var(--size-avatar); display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-lg); background: var(--accent); color: var(--on-accent); font-size: var(--font-size-xs); }
 
 .a3-perms { border: var(--size-border) solid var(--win-border); border-radius: var(--radius-lg); background: var(--win-surface); overflow: hidden; }
 .a3-perms__row { display: grid; grid-template-columns: calc(var(--width-kv-label) + var(--space-10)) minmax(0, 1fr) auto; gap: var(--space-6); align-items: center; min-block-size: calc(var(--size-control) + var(--space-8)); padding: var(--space-4) var(--space-8); border-block-start: var(--size-border) solid var(--win-divider-subtle); font-size: var(--font-size-md); }
@@ -632,8 +661,9 @@ button.a3-citations__item:hover { border-color: var(--accent); color: var(--acce
 /* 768–1279: the left menu collapses into an icon rail, widgets in two columns. */
 @media (max-width: 1279.98px) {
   .a3-sidenav { flex-basis: var(--size-rail); padding-inline: var(--space-3); align-items: center; }
-  .a3-nav__item { justify-content: center; padding-inline: 0; inline-size: var(--size-control); }
-  .a3-nav__label, .a3-nav__count, .a3-nav__sub { display: none; }
+  .a3-nav__item { flex: none; justify-content: center; padding-inline: 0; inline-size: var(--size-control); }
+  .a3-nav__label, .a3-nav__count, .a3-nav__sub, .a3-nav__toggle { display: none; }
+  .a3-nav__row { justify-content: center; }
   .a3-span-3, .a3-span-4, .a3-span-5 { grid-column: span 6; }
   .a3-span-7, .a3-span-8 { grid-column: span 12; }
   .a3-desk-split { flex-wrap: wrap; }
@@ -646,8 +676,9 @@ button.a3-citations__item:hover { border-color: var(--accent); color: var(--acce
 /* Below 768: phone. The menu is a horizontal strip under the top bar. */
 @media (max-width: 767.98px) {
   .a3-os__body { flex-direction: column; }
-  .a3-sidenav { flex: 0 0 auto; flex-direction: row; align-items: stretch; gap: var(--space-2); padding: var(--space-3); overflow-x: auto; border-inline-end: 0; border-block-end: var(--size-border) solid var(--chrome-border); }
+  .a3-sidenav { position: static; align-self: auto; block-size: auto; flex: 0 0 auto; flex-direction: row; align-items: stretch; gap: var(--space-2); padding: var(--space-3); overflow-x: auto; border-inline-end: 0; border-block-end: var(--size-border) solid var(--chrome-border); }
   .a3-nav { flex-direction: row; }
+  .a3-sidenav > .a3-nav { flex: 0 0 auto; overflow: visible; }
   .a3-nav__item { inline-size: auto; padding-inline: var(--space-5); }
   .a3-nav__label { display: inline; }
   .a3-sidenav__footer { margin: 0; padding: 0; border: 0; flex-direction: row; }

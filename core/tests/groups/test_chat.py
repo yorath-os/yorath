@@ -8,7 +8,15 @@ import pytest
 from sqlalchemy import select
 
 from tests.fixtures.corpus import NO_HITS_REPLY, REPLY
-from tests.fixtures.world import ask, ask_model, event, external_chat, parse_sse, seed_chat
+from tests.fixtures.world import (
+    PUBLIC_MODEL,
+    ask,
+    ask_model,
+    event,
+    external_chat,
+    parse_sse,
+    seed_chat,
+)
 from yorath.control.journal import AuditEvent, AuditEventType, GenAI, SpanKind, TraceSpan
 from yorath.control.model import (
     AttemptStatus,
@@ -42,9 +50,8 @@ async def test_question_becomes_execution_with_trace_and_outcome(
     assert events[1][1]["status"] == "done" and events[1][1]["data_class"] == "internal"
     citations = event(events, "citations")["citations"]
     assert citations and citations[0]["heading_path"] == "Vacation policy > Carryover"
-    assert event(events, "citations")["denied"] == [
-        "hr-salaries"
-    ]  # the agent is given only team-docs
+    # hr-salaries is bound to no slot: it is not searched, so it is not even among the denied
+    assert event(events, "citations")["denied"] == []
     done = events[-1][1]
     assert done["status"] == "succeeded" and done["text"] == "".join(REPLY)
     assert done["usage"] == {"input_tokens": 642, "output_tokens": 24, "calls": 2}
@@ -89,7 +96,8 @@ async def test_question_becomes_execution_with_trace_and_outcome(
     assert root.attributes["yorath.loop.tool_results_shortened"] == 0
     assert root.attributes["yorath.loop.tool_results_removed"] == 0
     assert (
-        first_llm.attributes["yorath.tools"] == ["search_docs", "query_records", "ask_agent"]
+        # the tools of the bound slots: docs (search, read) and research; records is not bound
+        first_llm.attributes["yorath.tools"] == ["search_docs", "read_doc", "ask_agent"]
         and first_llm.model == "fake-chat"
     )
     prompt = json.dumps(second_llm.attributes[GenAI.INPUT_MESSAGES], ensure_ascii=False)
@@ -109,17 +117,16 @@ async def test_question_becomes_execution_with_trace_and_outcome(
         AuditEventType.EXECUTION_STARTED,
         AuditEventType.TOOL_CALLED,
         AuditEventType.DATA_ACCESSED,
-        AuditEventType.POLICY_DENIED,
         AuditEventType.LLM_CALLED,
         AuditEventType.OUTCOME_RECORDED,
         AuditEventType.EXECUTION_FINISHED,
     ):
         assert t in types, t
+    # hr-salaries is bound to no slot: the PDP is never asked about it
+    assert AuditEventType.POLICY_DENIED not in types
     llm_audit = [a for a in audit if a.event_type is AuditEventType.LLM_CALLED]
     assert len(llm_audit) == 2 and llm_audit[1].data_class is DataClass.INTERNAL
     assert all(a.model == "fake-chat" and "56" not in json.dumps(a.details) for a in llm_audit)
-    denied = next(a for a in audit if a.event_type is AuditEventType.POLICY_DENIED)
-    assert "agent-not-allowed-for-asset" in denied.reason
 
     msgs = (await api.get(f"/chat/conversations/{conv['id']}/messages")).json()
     assert [m["role"] for m in msgs] == ["user", "assistant"]
@@ -137,9 +144,11 @@ async def test_question_becomes_execution_with_trace_and_outcome(
 
 @pytest.mark.covers("INV-MOD-1", "INV-EXEC-2")
 async def test_model_denied_by_class_blocks_call(make_app, session, tmp_path, backends):
-    api, app = await seed_chat(session, make_app, tmp_path, external_classes=[DataClass.PUBLIC])
+    api, app = await seed_chat(session, make_app, tmp_path, public_model=True)
     conv = (await api.post("/chat/conversations", json={})).json()
-    events = await ask(api, conv["id"], "How many vacation days can I carry over?")
+    events = await ask_model(
+        api, conv["id"], "How many vacation days can I carry over?", PUBLIC_MODEL
+    )
     kinds = [e for e, _ in events]
     # the first call (public context) is allowed; after search_docs the context is internal: denied
     assert "error" in kinds and "token" not in kinds and len(backends.chat) == 1
@@ -154,7 +163,7 @@ async def test_model_denied_by_class_blocks_call(make_app, session, tmp_path, ba
         select(AuditEvent).where(AuditEvent.execution_id == execution.id,
                                  AuditEvent.event_type == AuditEventType.POLICY_DENIED)
     )).all()  # fmt: skip
-    assert any(a.model == "fake-chat" and a.data_class is DataClass.INTERNAL for a in denied)
+    assert any(a.model == "fake-public" and a.data_class is DataClass.INTERNAL for a in denied)
     msgs = (await api.get(f"/chat/conversations/{conv['id']}/messages")).json()
     assert msgs[-1]["content"].startswith("Denied by policy: call to model")
     await api.aclose()
@@ -167,8 +176,8 @@ async def test_no_hits_gives_honest_answer_from_model(make_app, session, tmp_pat
     done = events[-1][1]
     assert done["status"] == "succeeded" and done["text"] == NO_HITS_REPLY
     assert len(backends.chat) == 2
-    cites = event(events, "citations")
-    assert cites["citations"] == [] and cites["denied"] == ["hr-salaries"]
+    # nothing found and nothing denied: no citations event at all
+    assert "citations" not in [e for e, _ in events]
     tool_done = [p for e, p in events if e == "tool" and p["status"] == "done"][0]
     assert tool_done["hits"] == 0
     await api.aclose()
@@ -375,6 +384,23 @@ async def test_external_model_chosen_in_chat(make_app, session, tmp_path, backen
     events = await ask_model(api, conv["id"], "question", "local/other")
     assert next(p for e, p in events if e == "error")["code"] == "model_denied"
     assert "local/other" in events[-1][1]["text"] and len(backends.openrouter) == 2
+    await api.aclose()
+
+
+async def test_external_chat_uses_replacement_key(make_app, session, tmp_path, backends):
+    api = await external_chat(session, make_app, tmp_path)
+    backends.openrouter_keys.add("sk-or-replacement")
+    response = await api.put(
+        "/setup/openrouter", json={"api_key": "sk-or-replacement", "consent": True}
+    )
+    assert response.status_code == 200
+    assert response.json()["model"]["model_id"] == "openai/x"
+
+    conversation = (await api.post("/chat/conversations", json={})).json()["id"]
+    events = await ask_model(api, conversation, "How much vacation?", "openrouter/default")
+    assert events[-1][1]["status"] == "succeeded"
+    assert backends.openrouter[0]["auth"] == "Bearer sk-or-replacement"
+    assert backends.openrouter[0]["body"]["model"] == "openai/x"
     await api.aclose()
 
 

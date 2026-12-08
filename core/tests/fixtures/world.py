@@ -11,6 +11,7 @@ from sqlalchemy import select
 from tests.fixtures.corpus import AGENTS_DIR, OWNER, POLICY_MD, SECRET_MD
 from yorath.control.agents.loader import sync_agents_dir
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     AgentMode,
     AgentRevision,
@@ -110,9 +111,11 @@ async def ask_model(api, conversation_id: str, text: str, model: str):
         return await read_sse(r)
 
 
-async def open_for_owner(app, session):
+async def open_for_owner(app, session, name: str = "document-assistant"):
     owner = await session.scalar(select(User).where(User.role == "owner"))
-    agent, rev, card, body = await load_agent(session, "document-assistant", AGENTS_DIR)
+    agent, rev, card, body, deployment = await load_agent(
+        session, name, AGENTS_DIR, DEFAULT_NAMESPACE_ID
+    )
     ctx = await open_context(
         session,
         app.state.journal,
@@ -120,6 +123,7 @@ async def open_for_owner(app, session):
         revision=rev,
         card=card,
         body=body,
+        deployment=deployment,
         actor=owner,
         effective_principal=owner,
         trigger=ExecutionTrigger.USER_MESSAGE,
@@ -162,8 +166,29 @@ async def make_agent(session, name: str, mode: AgentMode, runtime: str = "native
     return rev
 
 
-async def seed_chat(session, make_app, tmp_path, *, external_classes=None, agents_dir=AGENTS_DIR):
-    """Owner, models, team-docs with the policy and hr-salaries, closed to the agent."""
+async def bind_models(api, agent: str, models: list[str], namespace: str = "default") -> dict:
+    """The owner binds the ``model`` slot of the agent's Deployment (the first is the default)."""
+    headers = {"X-Yorath-Namespace": namespace}
+    agents = (await api.get("/agents", headers=headers)).json()
+    deployment = next(a["deployment"] for a in agents if a["name"] == agent)
+    r = await api.put(
+        f"/deployments/{deployment['id']}/bindings", headers=headers,
+        json={"bindings": {"model": models}},
+    )  # fmt: skip
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+PUBLIC_MODEL = "local/public"  # a second model of the binding that allows only public data
+
+
+async def seed_chat(session, make_app, tmp_path, *, public_model=False, agents_dir=AGENTS_DIR):
+    """Owner, models, team-docs with the policy and hr-salaries, closed to the agent.
+
+    ``public_model``: Document Assistant also gets ``local/public`` (only public data) as a second
+    model of its binding; a run that names it is blocked once it reads internal data (criterion 6).
+    An activated Deployment needs a default model that allows its slots' class, so the restricted
+    model is never the default one."""
     app = make_app(documents_dir=tmp_path / "docs", agents_dir=agents_dir)
     api = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
     await api.post("/auth/setup", json=OWNER)
@@ -172,10 +197,15 @@ async def seed_chat(session, make_app, tmp_path, *, external_classes=None, agent
         session, "local/embeddings", ModelProvider.OLLAMA, "fake-embed", list(DataClass)
     )
     await register_model(
-        session, "local/default", ModelProvider.OLLAMA, "fake-chat",
-        external_classes or list(DataClass), is_default=True,
+        session, "local/default", ModelProvider.OLLAMA, "fake-chat", list(DataClass),
+        is_default=True,
     )  # fmt: skip
     assets = {a["name"]: a for a in (await api.get("/data/assets")).json()}
+    if public_model:  # after team-docs exists: a changed Deployment is not filled in any more
+        await register_model(
+            session, PUBLIC_MODEL, ModelProvider.OLLAMA, "fake-public", [DataClass.PUBLIC]
+        )
+        await bind_models(api, "document-assistant", ["local/default", PUBLIC_MODEL])
     r = await api.post("/data/assets", json={"name": "hr-salaries", "data_class": "internal"})
     assets["hr-salaries"] = r.json()
     await api.post(f"/data/assets/{assets['team-docs']['id']}/documents",

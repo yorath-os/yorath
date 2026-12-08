@@ -20,7 +20,8 @@ from yorath.control.identity.schemas import (
 )
 from yorath.control.identity.service import IdentityError, resolve_session
 from yorath.control.journal import AuditEventType
-from yorath.control.model import User
+from yorath.control.model import DEFAULT_NAMESPACE_ID, User
+from yorath.control.namespaces.scope import NsScope
 
 router = APIRouter(tags=["identity"])
 
@@ -60,6 +61,7 @@ async def setup(data: SetupIn, request: Request, response: Response, db: Db, jou
             login=data.login, password=data.password, display_name=data.display_name, role="owner"
         ),
         actor=None,
+        namespace_id=DEFAULT_NAMESPACE_ID,
     )
     # agents were synced at core start, when there was no owner yet
     await service.ensure_service_accounts(db)
@@ -98,9 +100,12 @@ async def list_users(_: Owner, db: Db):
 
 
 @router.post("/users", response_model=UserOut, status_code=201)
-async def create_user(data: UserCreate, owner: Owner, db: Db, journal: JournalDep):
+async def create_user(data: UserCreate, owner: Owner, scope: NsScope, db: Db, journal: JournalDep):
+    """The new user becomes a member of the request Namespace."""
     try:
-        return await service.create_user(db, journal, data, actor=owner)
+        return await service.create_user(
+            db, journal, data, actor=owner, namespace_id=scope.namespace_id
+        )
     except IdentityError as exc:
         raise HTTPException(409 if exc.code == "login_taken" else 422, detail=exc.code) from exc
 

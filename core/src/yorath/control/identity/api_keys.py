@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yorath.control.identity.deps import CurrentUser, Db, JournalDep
 from yorath.control.journal import AuditEventType, Journal
 from yorath.control.model import Agent, AgentRevision, ApiKey, ModelProvider, ModelResource, User
+from yorath.control.namespaces.scope import NsAdmin, NsScope
 from yorath.db import utcnow
 
 KEY_PREFIX = "yorath_key_"
@@ -97,6 +98,7 @@ async def _audit(
     if journal is not None:
         await journal.audit(
             event,
+            namespace_id=key.namespace_id,
             actor_principal_id=actor_id,
             details={
                 "kind": "api_key",
@@ -117,12 +119,15 @@ async def issue_api_key(
     agent: Agent | None = None,
     scope: str | None = None,
     models: list[str] | None = None,
+    *,
+    namespace_id: uuid.UUID,
 ) -> tuple[ApiKey, str]:
     """Default ``scope``: ``agent`` with an agent, ``model`` without; ``agent_self`` is only for
-    connecting an agent (change connected-agents)."""
+    connecting an agent (change connected-agents). The key's calls run in ``namespace_id``."""
     token = KEY_PREFIX + secrets.token_urlsafe(32)
     key = ApiKey(
         user_id=user.id,
+        namespace_id=namespace_id,
         name=name,
         prefix=token[:SHOWN_CHARS],
         token_hash=_hash(token),
@@ -205,6 +210,7 @@ class ApiKeyOut(BaseModel):
     revoked_at: datetime | None
     agent: str | None = None
     models: list[str] | None = None
+    namespace_id: uuid.UUID
 
 
 class ApiKeyCreated(ApiKeyOut):
@@ -223,6 +229,7 @@ def _out(key: ApiKey, login: str, agent: str | None = None) -> dict:
         "revoked_at": key.revoked_at,
         "agent": agent,
         "models": key.models,
+        "namespace_id": key.namespace_id,
     }
 
 
@@ -238,6 +245,30 @@ async def list_keys(user: CurrentUser, db: Db) -> list[dict]:
         query = query.where(ApiKey.user_id == user.id)
     rows = await db.execute(query.order_by(ApiKey.created_at.desc()))
     return [_out(key, login, agent) for key, login, agent in rows.all()]
+
+
+@router.get("/namespace", response_model=list[ApiKeyOut])
+async def list_namespace_keys(scope: NsAdmin, db: Db) -> list[dict]:
+    """Every key issued in the request Namespace, whoever owns it: for its ``admin``."""
+    rows = await db.execute(
+        select(ApiKey, User.login, Agent.name)
+        .join(User, User.id == ApiKey.user_id)
+        .outerjoin(Agent, Agent.id == ApiKey.agent_id)
+        .where(ApiKey.namespace_id == scope.namespace_id)
+        .order_by(ApiKey.created_at.desc())
+    )
+    return [_out(key, login, agent) for key, login, agent in rows.all()]
+
+
+@router.delete("/namespace/{key_id}", status_code=204)
+async def delete_namespace_key(
+    key_id: uuid.UUID, scope: NsAdmin, db: Db, journal: JournalDep
+) -> None:
+    """An ``admin`` revokes any key of its Namespace; a key of another one answers as missing."""
+    key = await db.get(ApiKey, key_id)
+    if key is None or key.namespace_id != scope.namespace_id:
+        raise HTTPException(404, detail="api_key_not_found")
+    await revoke_api_key(db, journal, scope.user.id, key)
 
 
 @router.get("/agents", response_model=list[str])
@@ -280,7 +311,9 @@ async def key_model_choices(_: CurrentUser, db: Db) -> list[dict]:
 
 
 @router.post("", response_model=ApiKeyCreated, status_code=201)
-async def create_key(data: ApiKeyIn, user: CurrentUser, db: Db, journal: JournalDep) -> dict:
+async def create_key(data: ApiKeyIn, scope: NsScope, db: Db, journal: JournalDep) -> dict:
+    """A key of the request Namespace: its calls run in that Namespace."""
+    user = scope.user
     agent = None
     if data.agent:
         try:
@@ -288,7 +321,9 @@ async def create_key(data: ApiKeyIn, user: CurrentUser, db: Db, journal: Journal
         except AgentNotCallable as exc:
             raise HTTPException(422, detail={"code": exc.code, "message": str(exc)}) from exc
     models = await _checked_models(db, data.models)
-    key, token = await issue_api_key(db, journal, user, data.name.strip(), agent, models=models)
+    key, token = await issue_api_key(
+        db, journal, user, data.name.strip(), agent, models=models, namespace_id=scope.namespace_id
+    )
     return {**_out(key, user.login, agent.name if agent else None), "key": token}
 
 
@@ -331,6 +366,7 @@ async def set_key_models(
     await db.commit()
     await journal.audit(
         AuditEventType.API_KEY_MODELS_CHANGED,
+        namespace_id=key.namespace_id,
         actor_principal_id=user.id,
         details={"key_id": str(key.id), "name": key.name, "prefix": key.prefix,
                  "before": before, "after": key.models},

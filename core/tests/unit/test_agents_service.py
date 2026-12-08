@@ -1,15 +1,4 @@
-from yorath.control.agents.service import card_out, control_level_for, normalize_tools
-
-
-def test_normalize_tools_flattens_targets():
-    tools = normalize_tools(
-        ["search_docs", {"ask_agent": ["research-agent"]}, {"web_search": None}]
-    )
-    assert [(t.name, t.targets) for t in tools] == [
-        ("search_docs", []),
-        ("ask_agent", ["research-agent"]),
-        ("web_search", []),
-    ]
+from yorath.control.agents.service import card_out, control_level_for
 
 
 def test_control_level_follows_runtime():
@@ -20,7 +9,20 @@ def test_control_level_follows_runtime():
     assert control_level_for("hermes").value == "gateway"
 
 
-def test_card_out_uses_defaults_for_old_front_matter():
-    card = card_out({"name": "x", "mode": "delegated"})
-    assert card.model == "local/default" and card.tools == [] and card.data == []
-    assert card.max_data_class == "internal" and card.triggers == ["chat"]
+def test_card_out_shows_slots_and_nothing_for_the_removed_format():
+    card = card_out(
+        {"name": "x-agent", "mode": "delegated",
+         "requires": {"docs": {"kind": "data", "operations": ["search"]}, "model": {"kind": "model"}}}
+    )  # fmt: skip
+    assert {n: s.model_dump() for n, s in card.requires.items()} == {
+        "docs": {
+            "kind": "data",
+            "operations": ["search"],
+            "max_class": "internal",
+            "optional": False,
+        },
+        "model": {"kind": "model", "operations": [], "max_class": None, "optional": False},
+    }
+    assert card.triggers == ["chat"]
+    old = card_out({"name": "x-agent", "mode": "delegated", "data": ["team-docs"]})
+    assert (old.requires, old.triggers) == ({}, [])

@@ -18,6 +18,13 @@
 #   yorath agent list|add|remove|upgrade|restart|model|telegram|internet|logs  connected agents (OpenClaw, Hermes)
 #   yorath node token|list|approve|revoke|sync    cluster: nodes by token, WireGuard tunnel
 #   yorath node set-classes <node> <classes…>     data classes that may be sent to a node
+#   yorath namespace create|list|member|grant     Namespaces: members and roles, grants of sources and models
+#   yorath namespace egress mode|token|ca|status|resource|template   the egress gateway of a Namespace
+#   yorath deploy create|check|activate|disable|list   Deployments: an agent in a Namespace, its slot bindings
+#   yorath deploy key create|list|revoke, external-class   keys and class ceiling of a workflow outside Yorath
+#   yorath runtime list|ceiling                   class ceiling of the external runtimes (owner)
+#   yorath tool add|list|confirm|disable|enable|refresh   tool catalog: MCP servers and their operations
+#   yorath connection add|list|disable|enable     Connections of a Namespace (secret with --secret-stdin)
 #   yorath help                           this list
 # help:end
 #
@@ -323,6 +330,7 @@ do_restore() {  # backup reason(restore|rollback|failed-update)
     -c "DROP DATABASE IF EXISTS \"$n\" WITH (FORCE)" -c "CREATE DATABASE \"$n\" OWNER \"$u\"" >/dev/null
   compose exec -T db pg_restore -U "$u" -d "$n" --no-owner --single-transaction --exit-on-error < "$dir/db.dump" \
     || die "pg_restore failed; safety backup: $safety"
+  restore_cluster_peers || die "WireGuard peers could not be restored from the database; safety backup: $safety"
   for v in $VOLUMES; do
     [ -f "$dir/$v.tar.gz" ] || continue
     say "volume $v"
@@ -853,9 +861,33 @@ cluster_units() {
 node_sync() {  # peers from installer/.cluster/peers.conf (written by the core) → interface without dropping tunnels
   [ -f "$WG_CONF" ] || return 0
   tmp="$(mktemp)"; chmod 600 "$tmp"
-  wg-quick strip yorath-wg > "$tmp"
-  [ -f "$CLUSTER_DIR/peers.conf" ] && cat "$CLUSTER_DIR/peers.conf" >> "$tmp"
-  wg syncconf yorath-wg "$tmp"; rm -f "$tmp"
+  if ! wg-quick strip yorath-wg > "$tmp" ||
+     { [ -f "$CLUSTER_DIR/peers.conf" ] && ! cat "$CLUSTER_DIR/peers.conf" >> "$tmp"; } ||
+     ! wg syncconf yorath-wg "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+}
+
+restore_cluster_peers() {  # rebuild even when rollback is to a core without peer reconciliation
+  [ -s "$WG_DIR/main.key" ] && [ -f "$WG_CONF" ] || return 0
+  mkdir -p "$CLUSTER_DIR" || return 1
+  peers="$(mktemp "$CLUSTER_DIR/.peers.XXXXXX")" || return 1
+  case "$(local_get YORATH_COMPOSE_FILES)" in
+    *compose.cluster.yaml*)
+      if ! compose exec -T db psql -XAt -v ON_ERROR_STOP=1 -U "$(db_user)" -d "$(db_name)" > "$peers" <<'SQL'
+SELECT format(E'\n# %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32', name, wg_public_key, overlay_ip)
+FROM nodes WHERE role = 'worker' AND status IN ('active', 'lost')
+AND wg_public_key IS NOT NULL AND overlay_ip IS NOT NULL ORDER BY overlay_ip;
+SQL
+      then
+        rm -f "$peers"
+        return 1
+      fi ;;
+  esac
+  mv -f "$peers" "$CLUSTER_DIR/peers.conf" || return 1
+  if wg show yorath-wg >/dev/null 2>&1; then node_sync; fi
 }
 
 main_url() {  # the address worker nodes use to reach the main node: the same as the panel
@@ -885,6 +917,7 @@ cmd_node() {
       main_url="$(main_url)"
       echo "On the new server (Ubuntu 24.04, as root):"
       clone_hint "$(git -C "$YORATH_DIR" remote get-url origin 2>/dev/null || true)"
+      echo "  If the worker already has this release, reuse its existing checkout."
       echo "  2. Join the cluster:"
       compose exec -T core yorath node token --endpoint "$endpoint" --url "$main_url" \
         --main-key "$(wg pubkey < "$WG_DIR/main.key")" --ca-fingerprint "$fp" < /dev/null ;;
@@ -928,6 +961,16 @@ case "$cmd" in
   model) cmd_model "$@" ;;
   agent) cmd_agent "$@" ;;
   node) cmd_node "$@" ;;
+  namespace)
+    # a resource secret comes on stdin (--secret-stdin); every other command gets none
+    case " $* " in
+      *" --secret-stdin "*) compose exec -T core yorath namespace "$@" ;;
+      *) compose exec -T core yorath namespace "$@" < /dev/null ;;
+    esac ;;
+  deploy) compose exec -T core yorath deploy "$@" < /dev/null ;;
+  runtime) compose exec -T core yorath runtime "$@" < /dev/null ;;
+  tool) compose exec -T core yorath tool "$@" < /dev/null ;;
+  connection) compose exec -T core yorath connection "$@" ;;  # stdin: the secret
   -h|--help|help) cmd_help ;;
   *) die "unknown command $cmd (yorath help)" ;;
 esac

@@ -8,20 +8,38 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 
-class ToolOut(BaseModel):
-    name: str
-    targets: list[str] = []
+class SlotOut(BaseModel):
+    kind: str
+    operations: list[str]
+    max_class: str | None
+    optional: bool
 
 
 class CardOut(BaseModel):
-    """md file header from the revision ``front_matter``; the dict is read with defaults."""
+    """What the revision needs: its slots (decision 48) and triggers."""
 
-    model: str
-    models: list[str]
-    tools: list[ToolOut]
-    data: list[str]
-    max_data_class: str
+    requires: dict[str, SlotOut]
     triggers: list[str]
+
+
+class DeploymentOut(BaseModel):
+    """The agent's Deployment in a Namespace: status, revision, bindings, check problems."""
+
+    id: uuid.UUID
+    namespace: str
+    agent: str
+    status: str
+    revision_policy: str
+    revision_no: int
+    latest_revision_no: int
+    requires: dict[str, SlotOut]
+    bindings: dict[str, list[str]]
+    problems: list[dict[str, Any]]
+    customized: bool
+    runtime: str = "native"
+    # an external runtime: data_class (the ceiling in force), chosen, runtime_ceiling, runs and
+    # uncorrelated (calls without X-Yorath-Run)
+    external: dict[str, Any] | None = None
 
 
 class RevisionOut(BaseModel):
@@ -63,7 +81,7 @@ class AgentOut(BaseModel):
     revision: RevisionOut | None
     executions: ExecutionSummary
     cost_usd: Decimal
-    model: str | None = None  # chosen in the agent's settings; None: the md file's model
+    deployment: DeploymentOut | None = None  # in the Namespace of the request
 
 
 class OutcomeOut(BaseModel):

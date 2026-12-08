@@ -24,7 +24,7 @@ The same agent with the same instructions gives three different answers, and Jou
 ## Where each part comes from
 
 - **User** — role, department and links set on the Users screen — [Users and roles](users-and-roles.md).
-- **Agent** — `data`, `tools` and `max_data_class` in the agent's file — [Agent file format](../reference/agent-file-format.md).
+- **Agent** — the slots in the agent's file and what its Deployment in the Namespace binds to them — [Agent file format](../reference/agent-file-format.md), [Deployments](../agents/deployments.md).
 - **Data** — the access rules and class of each source on the Data screen — [Data classes](data-classes.md).
 
 For connected agents (OpenClaw, Hermes) and agents by API key, Yorath controls model calls, requests and the network, not the agent's own tools — see [Agents](https://yorath.io/agents/#summary).

@@ -34,8 +34,9 @@ tools (terminal, files in its container) are neither visible to nor restricted b
 - **Telegram**: whether the bot works and whom it answers; the token and user ids go in the fields
   below the block. See [Is the bot working?](#is-the-bot-working) below.
 
-**Model.** By default the agent uses `local/default`; pick another one under "Model" on its card or
-with `yorath agent model hermes openrouter/default`. The model needs a context window of at least
+**Model.** By default the agent uses `local/default`, bound to the `model` slot of its Deployment in
+`default`; bind another one with "Change bindings" on its card or with
+`yorath agent model hermes openrouter/default`. The model needs a context window of at least
 65,536 tokens.
 
 **Restart.** The "Restart" button or `yorath agent restart hermes`: the container is recreated with the

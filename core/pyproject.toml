@@ -14,6 +14,7 @@ dependencies = [
     "docker>=7.1",
     "fastapi>=0.162.0",
     "httpx>=0.28.1",
+    "jsonschema>=4.26",
     "mcp>=2.3,<3",
     "pgvector>=0.5.1",
     "pwdlib[argon2]>=0.3.1",
@@ -48,6 +49,8 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# the Zammad connector of the distribution is a package of its own; the groups run it as a server
+pythonpath = ["../connectors/zammad/src"]
 markers = [
     "group: the whole core on a live Postgres, stubs only at the boundary",
     "covers(*ids): invariants from tests/invariants.md that the test checks",
@@ -55,6 +58,7 @@ markers = [
 
 [tool.mypy]
 python_version = "3.14"
+mypy_path = "../connectors/zammad/src"
 ignore_missing_imports = true
 
 [dependency-groups]

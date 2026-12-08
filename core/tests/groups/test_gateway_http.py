@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from tests.fixtures.corpus import REPLY
-from tests.fixtures.world import open_for_owner, seed_chat
+from tests.fixtures.world import PUBLIC_MODEL, open_for_owner, seed_chat
 from yorath.control.journal import AuditEvent, AuditEventType, ControlLevel
 from yorath.control.model import DataClass, ExecutionStatus, ExecutionToken
 from yorath.db import utcnow
@@ -248,12 +248,14 @@ async def test_responses_function_call_round_trip(make_app, session, tmp_path, b
 
 @pytest.mark.covers("INV-GW-2")
 async def test_responses_blocked_by_class_like_chat(make_app, session, tmp_path, backends):
-    api, app = await seed_chat(session, make_app, tmp_path, external_classes=[DataClass.PUBLIC])
+    api, app = await seed_chat(session, make_app, tmp_path, public_model=True)
     ctx = await open_for_owner(app, session)
     auth = {"Authorization": f"Bearer {await issue(app, session, ctx)}"}
     ctx.max_data_class_seen = DataClass.CONFIDENTIAL
     calls = len(backends.chat)
-    r = await api.post("/gateway/v1/responses", json=RESPONSES, headers=auth)
+    r = await api.post(
+        "/gateway/v1/responses", json={**RESPONSES, "model": PUBLIC_MODEL}, headers=auth
+    )
     assert r.status_code == 403 and r.json()["error"]["code"] == "model_denied"
     assert len(backends.chat) == calls
     await api.aclose()

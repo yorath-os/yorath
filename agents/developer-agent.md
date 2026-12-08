@@ -2,13 +2,10 @@
 name: developer-agent
 description: Works on tasks from issues and prepares a pull request
 runtime: codex
-model: openrouter/default
-models: [openrouter/default, local/default]
 mode: autonomous
-tools:
-  - github
-data: []
-max_data_class: internal
+requires:
+  model: {kind: model, max_class: internal}
+  github: {kind: tool}
 triggers: [issue]
 ---
 You are a developer. A working copy of the repository is already checked out; the task is the issue text.

@@ -5,10 +5,24 @@ from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, UniqueConstraint, false, true
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    false,
+    select,
+    text,
+    true,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from yorath.control.model.governance import DataClass
 from yorath.db import Base, CreatedAt, UUIDPk, enum_column
 
 ALL_DATA_CLASSES = ("public", "internal", "confidential", "restricted")
@@ -22,10 +36,19 @@ class Cluster(UUIDPk, CreatedAt, Base):
     name: Mapped[str] = mapped_column(String(100), unique=True)
 
 
+async def lock_cluster(session: AsyncSession) -> Cluster | None:
+    """Serialize writes that change cluster membership, status or capacity."""
+    return await session.scalar(
+        select(Cluster).order_by(Cluster.created_at, Cluster.id).limit(1).with_for_update()
+    )
+
+
 class Node(UUIDPk, CreatedAt, Base):
     """Node inventory (decision 23): filled in by the installer."""
 
     __tablename__ = "nodes"
+    __table_args__ = (Index("uq_nodes_current_name", "name", unique=True,
+                            postgresql_where=text("status <> 'revoked'")),)  # fmt: skip
 
     cluster_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("clusters.id"))
     name: Mapped[str] = mapped_column(String(100))
@@ -55,6 +78,13 @@ class Node(UUIDPk, CreatedAt, Base):
     cluster: Mapped[Cluster] = relationship()
 
 
+async def current_node_by_name(session: AsyncSession, name: str) -> Node | None:
+    return await session.scalar(
+        select(Node).where(Node.name == name, Node.status != "revoked")
+        .execution_options(populate_existing=True)
+    )  # fmt: skip
+
+
 class RuntimeType(UUIDPk, Base):
     """Technology: ``native``, ``codex``, ``openclaw`` (reference table, filled by a migration)."""
 
@@ -62,6 +92,9 @@ class RuntimeType(UUIDPk, Base):
 
     name: Mapped[str] = mapped_column(String(50), unique=True)
     display_name: Mapped[str] = mapped_column(String(100))
+    # an external runtime (``dify``, ``external``): the highest class the owner lets out to it;
+    # NULL for the runtimes Yorath runs itself
+    max_data_class: Mapped[DataClass | None] = mapped_column(enum_column(DataClass, "data_class"))
 
 
 class RuntimeInstallation(UUIDPk, CreatedAt, Base):
@@ -102,6 +135,8 @@ class ModelResource(UUIDPk, CreatedAt, Base):
     # ``local/default`` points at a catalog model (decision 44); its model_id, window and classes
     # mirror the target so that readers of ``local/default`` need no join
     alias_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_resources.id"))
+    # NULL: an installation resource, reachable by a Namespace only through a grant (decision 47)
+    namespace_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("namespaces.id"))
 
 
 class ModelServer(UUIDPk, CreatedAt, Base):

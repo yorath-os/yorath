@@ -1,0 +1,22 @@
+# Deployments of the built-in agents in Namespace `default` (decision 48): slot → resources, by
+# name, in order (the first model is the default one; an operation of the tool catalog is
+# `<provider>.<operation>`). `yorath sync-agents` creates a missing
+# Deployment and fills it in as the named resources appear (a model registered later, the HR demo
+# set); a Deployment an admin has changed is never touched again. A resource that does not exist yet
+# is skipped. The agents are listed in the order they are activated: a recipient of `ask_agent`
+# before its caller.
+namespace: default
+deployments:
+  research-agent:
+    model: [local/default, openrouter/default]
+    web: [yorath.web_search]
+  document-assistant:
+    docs: [team-docs]
+    records: [hr-vacations]
+    model: [local/default, openrouter/default]
+    research: [research-agent]
+  developer-agent:
+    model: [openrouter/default, local/default]
+    github: [yorath.github]
+  model-api:
+    model: [local/default, "local/*"]

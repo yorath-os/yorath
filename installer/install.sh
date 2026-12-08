@@ -14,6 +14,7 @@
 #   YORATH_TLS_CERT=/path/cert.pem YORATH_TLS_KEY=/path/key.pem — your own certificate (corporate CA)
 #   YORATH_TLS=off                                       — HTTP only: API keys and text travel in the clear
 # Cluster worker node: sh installer/install.sh --join https://<main node> <token> (yorath node token).
+# Resume an interrupted worker setup after registration: sh installer/install.sh --resume-join.
 # Re-running is safe: secrets and the code in installer/.env.local stay unchanged; HTTPS
 # variables, when set, overwrite the previous mode.
 
@@ -59,11 +60,15 @@ handoff_installed() {
 main() {
 
 # cluster worker node (change cluster-nodes): install.sh --join <main node URL> <token>
-JOIN_URL=""; JOIN_TOKEN=""
-if [ "${1:-}" = "--join" ]; then
-  JOIN_URL="${2:?install.sh --join <main node URL> <token>}"
-  JOIN_TOKEN="${3:?install.sh --join <main node URL> <token>}"
-fi
+JOIN_URL=""; JOIN_TOKEN=""; RESUME_JOIN=""
+case "${1:-}" in
+  --join)
+    [ "$#" -eq 3 ] || die "usage: install.sh --join <main node URL> <token>"
+    JOIN_URL="${2:?main node URL}"; JOIN_TOKEN="${3:?join token}" ;;
+  --resume-join)
+    [ "$#" -eq 1 ] || die "usage: install.sh --resume-join"
+    RESUME_JOIN=1 ;;
+esac
 
 YORATH_DIR="${YORATH_DIR:-/opt/yorath}"
 YORATH_REPO="${YORATH_REPO:-https://github.com/yorath-os/yorath.git}"
@@ -103,6 +108,7 @@ case "$0" in
 esac
 [ -n "$from_clone" ] || exec </dev/null  # stdin is the script itself: nothing may read it, nothing asks
 if [ "$(id -u)" -ne 0 ]; then
+  [ -z "$JOIN_URL" ] || set -- --join '<main node URL>' '<token>'
   if [ -n "$from_clone" ]; then die "run as root:
     sudo sh $0${1:+ $*}"
   else die "run as root:
@@ -119,6 +125,7 @@ fi
 # --- 1b. Which release: decided before anything is installed --------------------------------
 [ -z "$from_clone" ] && [ -f "$YORATH_DIR/distribution.yaml" ] && handoff_installed "$@"
 if [ -z "$from_clone" ] && [ ! -f "$YORATH_DIR/distribution.yaml" ]; then
+  [ -z "$RESUME_JOIN" ] || die "no installation found in $YORATH_DIR; run the --join command from the main node"
   command -v git >/dev/null 2>&1 || { export DEBIAN_FRONTEND=noninteractive; apt_get update -qq; apt_get install -y -qq git >/dev/null; }
   resolve_version
   say "installing $PRODUCT $YORATH_VERSION from $YORATH_REPO"
@@ -163,24 +170,18 @@ else
 fi
 cd "$YORATH_DIR"
 
-if [ -z "$JOIN_URL" ] && grep -q '^YORATH_ROLE=worker$' installer/.env.local 2>/dev/null; then
-  # a joined worker node run again (new version, a GPU added): model servers and node services are
-  # brought up to date; the tunnel and the node identity stay as they are
-  say "this server is a cluster worker node: updating its services"
-  sh installer/node-models.sh
-  python3 installer/render-env.py >/dev/null
-  docker compose --project-directory installer -f installer/compose.worker.yaml -f installer/compose.models.yaml \
-    up -d --build --quiet-pull --remove-orphans 2>&1 | grep -v '^$' | tail -3 || true
-  say "worker node services are up to date; models are placed from the main node: yorath model pull <model> --node <node>"
-  exit 0
+if [ -n "$JOIN_URL" ]; then
+  exec sh installer/join.sh "$JOIN_URL" "$JOIN_TOKEN"
 fi
 
-if [ -n "$JOIN_URL" ]; then
-  # worker node: no database, core or panel; the main node's secrets never get here
-  sh installer/join.sh "$JOIN_URL" "$JOIN_TOKEN"
-  ln -sf "$YORATH_DIR/installer/yorath.sh" /usr/local/bin/yorath
-  YORATH_DIR="$YORATH_DIR" sh installer/yorath.sh egress on \
-    || say "warning: egress control was not enabled (yorath egress status)"
+if [ -n "$RESUME_JOIN" ]; then
+  exec sh installer/join.sh --resume-join
+fi
+
+if grep -q '^YORATH_ROLE=worker$' installer/.env.local 2>/dev/null; then
+  say "this server is a cluster worker node: updating its services"
+  sh installer/join.sh --update
+  say "worker node services are up to date; models are placed from the main node: yorath model pull <model> --node <node>"
   exit 0
 fi
 

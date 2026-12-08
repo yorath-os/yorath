@@ -1,3 +1,4 @@
+import { CopyBlock } from './ui/CopyBlock'
 import { useEffect, useRef, useState } from 'react'
 import {
   connectedError,
@@ -52,11 +53,9 @@ export function Nodes() {
     const r = await fetchNodes()
     if (!alive.current) return
     setNodes(r.status === 200 ? r.body : null)
-    const a = await fetchConnected()
+    const [a, m] = await Promise.all([fetchConnected(), fetchPlacements(true)])
     if (!alive.current) return
     setAgents(a.status === 200 && a.body ? a.body.filter((x) => x.connected) : [])
-    const m = await fetchPlacements()
-    if (!alive.current) return
     setServers(m.status === 200 && m.body ? m.body.servers : [])
   }
   const [now, setNow] = useState(() => Date.now())
@@ -80,14 +79,14 @@ export function Nodes() {
       setError(null)
     } else setError(connectedError(r.status, r.body))
   }
-  const act = async (name: string, action: 'approve' | 'revoke') => {
-    const r = await nodeAction(name, action)
+  const act = async (id: string, action: 'approve' | 'revoke') => {
+    const r = await nodeAction(id, action)
     setConfirm(null)
     if (r.status === 200) setError(null)
     else setError(connectedError(r.status, r.body))
     await load()
   }
-  const mainName = nodes.find((n) => n.role === 'main')?.name
+  const mainId = nodes.find((n) => n.role === 'main')?.id
   const used = nodes.filter((n) => n.status !== 'revoked').reduce((s, n) => s + n.units, 0)
 
   return (
@@ -111,15 +110,15 @@ export function Nodes() {
           const s = stale ? { label: 'no heartbeat', tone: 'warn' as Tone } : STATUS[n.status]
           const kind = stale ? 'stale' : n.status
           // an agent without a node runs on the main node
-          const here = agents.filter((a) => (a.node ?? mainName) === n.name)
-          const models = servers.filter((sv) => sv.node === n.name)
+          const here = agents.filter((a) => (a.node_id ?? (a.node === null ? mainId : undefined)) === n.id)
+          const models = servers.filter((sv) => sv.node_id === n.id)
           // shown only when the owner narrowed them: by default a node may receive every class
           const classes = n.allowed_data_classes ?? []
           return (
             <section
               key={n.id}
               role="listitem"
-              aria-label={`Node ${n.name}`}
+              aria-label={`Node ${n.name}${n.status === 'revoked' ? ' (revoked)' : ''}`}
               className={`a3-node a3-node--${kind}${n.role === 'main' ? ' a3-node--main' : ''}`}
             >
               <header className="a3-node__head">
@@ -148,7 +147,7 @@ export function Nodes() {
                   {models.map((sv) => (
                     <span
                       key={sv.server}
-                      className={`a3-node__agent a3-node__agent--${sv.status === 'ready' ? 'running' : 'none'}`}
+                      className={`a3-node__agent a3-node__agent--${sv.status === 'ready' && n.status === 'active' ? 'running' : 'none'}`}
                     >
                       {sv.server}: {sv.model ?? 'free'}
                     </span>
@@ -180,18 +179,18 @@ export function Nodes() {
                         : `heartbeat ${ago(silent)} ago`}
                 </span>
                 {n.role === 'worker' && n.status === 'pending' && (
-                  <Button size="sm" variant="primary" onClick={() => void act(n.name, 'approve')}>
+                  <Button size="sm" variant="primary" onClick={() => void act(n.id, 'approve')}>
                     Approve {n.name}
                   </Button>
                 )}
                 {n.role === 'worker' &&
                   n.status !== 'revoked' &&
-                  (confirm === n.name ? (
-                    <Button size="sm" variant="danger" onClick={() => void act(n.name, 'revoke')}>
+                  (confirm === n.id ? (
+                    <Button size="sm" variant="danger" onClick={() => void act(n.id, 'revoke')}>
                       Revoke {n.name}: the node's agents will become unavailable
                     </Button>
                   ) : (
-                    <Button size="sm" onClick={() => setConfirm(n.name)}>
+                    <Button size="sm" onClick={() => setConfirm(n.id)}>
                       Revoke {n.name}…
                     </Button>
                   ))}
@@ -218,8 +217,8 @@ export function Nodes() {
         <Notice tone="info">
           The token is single-use and valid until {dateTime(token.expires_at)}. On the new server, first get
           the same {PRODUCT} version into /opt/yorath (as for the first install), then run:
-          <pre className="a3-pre">{token.command}</pre>
-          Then approve the node here.{' '}
+          <CopyBlock label="Join command" text={token.command} />
+          If Yorath is already on the worker, reuse its checkout. Then approve the new registration here.{' '}
           <a href={`${DOCS_URL}/cluster/add-a-server/`} target="_blank" rel="noreferrer">
             Step-by-step guide
           </a>

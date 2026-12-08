@@ -56,6 +56,57 @@ class AuditEventType(StrEnum):
     AGENT_MODEL_CHANGED = "agent.model_changed"
     AGENT_RESTARTED = "agent.restarted"
     MODEL_DEFAULT_SWITCHED = "model.default_switched"
+    # change namespaces
+    NAMESPACE_CREATED = "namespace.created"
+    NAMESPACE_UPDATED = "namespace.updated"
+    NAMESPACE_MEMBER_ADDED = "namespace.member_added"
+    NAMESPACE_MEMBER_REMOVED = "namespace.member_removed"
+    NAMESPACE_DENIED = "namespace.denied"
+    GRANT_CREATED = "grant.created"
+    GRANT_REVOKED = "grant.revoked"
+    # change agent-slots-and-bindings
+    DEPLOYMENT_CREATED = "deployment.created"
+    DEPLOYMENT_UPDATED = "deployment.updated"
+    DEPLOYMENT_ACTIVATED = "deployment.activated"
+    DEPLOYMENT_DEGRADED = "deployment.degraded"
+    DEPLOYMENT_DISABLED = "deployment.disabled"
+    AGENT_MIGRATED = "agent.migrated"
+    EXECUTION_REJECTED = "execution.rejected"  # refused before an Execution exists
+    # change tool-providers-and-connections
+    TOOL_PROVIDER_REGISTERED = "tool_provider.registered"
+    TOOL_PROVIDER_REFRESHED = "tool_provider.refreshed"
+    TOOL_PROVIDER_DISABLED = "tool_provider.disabled"
+    TOOL_PROVIDER_ENABLED = "tool_provider.enabled"
+    TOOL_PROVIDER_REMOVED = "tool_provider.removed"
+    OPERATION_CONFIRMED = "operation.confirmed"
+    OPERATION_DISABLED = "operation.disabled"
+    OPERATION_ENABLED = "operation.enabled"
+    OPERATION_CONTRACT_UPDATED = "operation.contract_updated"  # a compatible change, accepted
+    OPERATION_CONTRACT_CHANGED = "operation.contract_changed"  # waits for the owner
+    CONNECTION_CREATED = "connection.created"
+    CONNECTION_UPDATED = "connection.updated"
+    CONNECTION_DISABLED = "connection.disabled"
+    CONNECTION_ENABLED = "connection.enabled"
+    # change deployment-api-and-helpdesk-slice
+    DEPLOYMENT_KEY_CREATED = "deployment.key_created"
+    DEPLOYMENT_KEY_REVOKED = "deployment.key_revoked"
+    REQUEST_UNEXPECTED_SCOPE = "request.unexpected_scope"  # a call tried to pick its own scope
+    TOOL_REPLAYED = "tool.replayed"  # a repeat with the same Idempotency-Key got the first answer
+    RUNTIME_UPDATED = "runtime.updated"  # the owner changed the class ceiling of a runtime
+    # change namespace-egress-gateway (decision 51); ``egress.allowed`` and ``egress.blocked`` of a
+    # Namespace gateway are told from the node proxy ones by ``details.source = "namespace"``
+    EGRESS_LEARNED = "egress.learned"  # mode learn let a new address through
+    EGRESS_FAILED = "egress.failed"  # the real system of a resource did not answer
+    EGRESS_RESOURCE_CREATED = "egress.resource_created"
+    EGRESS_RESOURCE_UPDATED = "egress.resource_updated"
+    EGRESS_RESOURCE_DISABLED = "egress.resource_disabled"
+    EGRESS_RESOURCE_ENABLED = "egress.resource_enabled"
+    EGRESS_RESOURCE_DELETED = "egress.resource_deleted"
+    EGRESS_MODE_CHANGED = "egress.mode_changed"
+    EGRESS_TOKEN_ROTATED = "egress.token_rotated"
+    EGRESS_REQUEST_APPROVED = "egress.request_approved"
+    EGRESS_REQUEST_DISMISSED = "egress.request_dismissed"
+    EGRESS_GATEWAY_DENIED = "egress.gateway_denied"  # a gateway key asked for what is not its own
 
 
 class Decision(StrEnum):

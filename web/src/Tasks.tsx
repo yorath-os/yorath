@@ -10,6 +10,7 @@ import {
   type TaskGroup,
   type TaskList,
 } from './api'
+import { boundSlots, ceilingOf } from './slots'
 import { asDataClass, clockTime, dateTime, duration, triggerLabel } from './format'
 import {
   JournalScreen,
@@ -71,7 +72,7 @@ function toSteps(events: JournalEvent[], live: boolean): TimelineStep[] {
 function toDetail(task: Task, data: ExecutionDetail, agent: AgentInfo | undefined): TaskDetail {
   const own = data.chain.find((c) => c.id === task.id)
   const events = data.events.filter((e) => e.execution_id === task.id)
-  const card = agent?.revision?.card
+  const requires = agent?.deployment?.requires ?? agent?.revision?.card.requires
   const live = task.status === 'running' || task.status === 'queued'
   return {
     id: task.id,
@@ -89,17 +90,18 @@ function toDetail(task: Task, data: ExecutionDetail, agent: AgentInfo | undefine
       ...(task.error ? [{ key: 'Error', value: task.error }] : []),
     ],
     steps: toSteps(events, live),
-    permissions: card
-      ? [
-          ...card.tools.map((t) => ({ id: `tool-${t.name}`, label: t.name })),
-          ...card.data.map((d) => ({ id: `data-${d}`, label: d })),
-          {
-            id: 'class',
-            label: `up to ${card.max_data_class}`,
-            dataClass: asDataClass(card.max_data_class),
-          },
-        ]
-      : [],
+    // the slots of the agent's Deployment in this Namespace with what they are bound to
+    permissions:
+      requires && agent
+        ? [
+            ...boundSlots(agent).map((b) => ({ id: `slot-${b.slot}`, label: `${b.slot} → ${b.value}` })),
+            {
+              id: 'class',
+              label: `up to ${ceilingOf(requires)}`,
+              dataClass: asDataClass(ceilingOf(requires)),
+            },
+          ]
+        : [],
     canStop: false,
   }
 }

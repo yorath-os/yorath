@@ -7,6 +7,7 @@ from tests.fixtures.corpus import AGENTS_DIR
 from tests.fixtures.world import seed_web
 from yorath.control.journal import AuditEvent, AuditEventType
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     AgentRevision,
     DataClass,
     Execution,
@@ -24,9 +25,12 @@ pytestmark = pytest.mark.group
 async def parent_context(app, session):
     await app.state.secrets.put("tavily_api_key", "tvly-test-key")
     owner = await session.scalar(select(User).where(User.role == "owner"))
-    agent, rev, card, body = await load_agent(session, "document-assistant", AGENTS_DIR)
+    agent, rev, card, body, deployment = await load_agent(
+        session, "document-assistant", AGENTS_DIR, DEFAULT_NAMESPACE_ID
+    )
     ctx = await open_context(
         session, app.state.journal, agent=agent, revision=rev, card=card, body=body,
+        deployment=deployment,
         actor=owner, effective_principal=owner, trigger=ExecutionTrigger.USER_MESSAGE,
     )  # fmt: skip
     app.state.contexts.add(ctx)
@@ -92,17 +96,20 @@ async def test_confidential_context_blocks_research_agent(make_app, session, bac
 
 
 @pytest.mark.covers("INV-AGT-3")
-async def test_target_outside_card_is_denied(make_app, session, backends):
+async def test_target_outside_the_slot_binding_is_denied(make_app, session, backends):
     api, app = await seed_web(session, make_app, backends)
     ctx, _ = await parent_context(app, session)
     result = await app.state.tool_gateway.call_tool(
         ctx, session, "ask_agent", {"agent": "document-assistant", "question": "to myself"}
     )
-    assert result.is_error and result.meta["denied"] and backends.chat == []
+    assert (result.is_error, result.meta["code"]) == (True, "agent_not_bound")
+    assert result.content == "Agent document-assistant is not bound to slot research of this agent."
+    assert backends.chat == [] and await child_of(session, ctx) is None
+    # an agent that does not exist is answered alike: the slot decides, not the registry
     unknown = await app.state.tool_gateway.call_tool(
         ctx, session, "ask_agent", {"agent": "nobody", "question": "who"}
     )
-    assert unknown.is_error and "unavailable" in unknown.content
+    assert unknown.content == "Agent nobody is not bound to slot research of this agent."
     await api.aclose()
 
 

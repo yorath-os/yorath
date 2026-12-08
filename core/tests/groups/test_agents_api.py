@@ -1,14 +1,22 @@
-"""My Agents on a live database: permissions from the revision, Execution and cost summary, latest Executions."""
+"""My Agents on a live database: slots of the revision and the Deployment of the Namespace, Execution
+and cost summary, latest Executions."""
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from tests.fixtures.corpus import AGENTS_DIR, OWNER
-from tests.fixtures.world import ask, event, open_for_owner, seed_chat
+from tests.fixtures.world import (
+    PUBLIC_MODEL,
+    ask,
+    ask_model,
+    event,
+    open_for_owner,
+    seed_chat,
+)
 from yorath.control.agents.loader import sync_agents_dir
 from yorath.control.journal import AuditEvent, AuditEventType
-from yorath.control.model import DataClass, Execution
+from yorath.control.model import Execution
 
 pytestmark = pytest.mark.group
 
@@ -21,14 +29,27 @@ async def test_agents_list_shows_card_and_execution_summary(make_app, session, t
     assert da["hosting"] == "managed" and da["enabled"] is True and da["service_account"] is None
     card = da["revision"]["card"]
     assert da["revision"]["revision_no"] == 1 and da["revision"]["path"] == "document-assistant.md"
-    assert {t["name"] for t in card["tools"]} == {"search_docs", "query_records", "ask_agent"}
-    assert next(t for t in card["tools"] if t["name"] == "ask_agent")["targets"] == [
-        "research-agent"
-    ]
-    assert (
-        card["data"] == ["team-docs", "hr-vacations"] and card["max_data_class"] == "confidential"
-    )
-    assert card["model"] == "local/default" and card["triggers"] == ["chat"]
+    assert card == {
+        "requires": {
+            "docs": {"kind": "data", "operations": ["search", "read"],
+                     "max_class": "confidential", "optional": True},
+            "records": {"kind": "data", "operations": ["query"], "max_class": "confidential",
+                        "optional": True},
+            "model": {"kind": "model", "operations": [], "max_class": "confidential",
+                      "optional": False},
+            "research": {"kind": "agent", "operations": [], "max_class": None, "optional": True},
+        },
+        "triggers": ["chat"],
+    }  # fmt: skip
+    deployment = da["deployment"]
+    assert (deployment["namespace"], deployment["status"], deployment["revision_no"]) == (
+        "default", "active", 1
+    )  # fmt: skip
+    # agents/deployments.yaml: the HR table and OpenRouter are not there yet, so not bound
+    assert deployment["bindings"] == {
+        "docs": ["team-docs"], "model": ["local/default"], "research": ["research-agent"]
+    }  # fmt: skip
+    assert deployment["problems"] == [] and deployment["customized"] is False
     assert da["executions"] == {"total": 0, "by_status": {}, "last_at": None}
     assert da["cost_usd"] == "0"
 
@@ -54,9 +75,9 @@ async def test_agents_list_shows_card_and_execution_summary(make_app, session, t
 
 
 async def test_denied_execution_listed_without_outcome(make_app, session, tmp_path):
-    api, app = await seed_chat(session, make_app, tmp_path, external_classes=[DataClass.PUBLIC])
+    api, app = await seed_chat(session, make_app, tmp_path, public_model=True)
     conv = (await api.post("/chat/conversations", json={})).json()
-    await ask(api, conv["id"], "how many days can be carried over?")
+    await ask_model(api, conv["id"], "how many days can be carried over?", PUBLIC_MODEL)
     runs = (await api.get("/agents/document-assistant/executions?limit=5")).json()
     assert runs[0]["status"] == "denied" and runs[0]["outcome"] is None
     da = next(a for a in (await api.get("/agents")).json() if a["name"] == "document-assistant")

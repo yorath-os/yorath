@@ -30,6 +30,7 @@ const PENDING = {
 }
 
 const NO_MODELS = { models: [], servers: [] }
+const MODELS_FOR_NODES = 'GET /api/cluster/models?include_revoked=true'
 
 describe('Nodes', () => {
   it('a token with the join command, node approval, Community units', async () => {
@@ -37,7 +38,7 @@ describe('Nodes', () => {
     const api = stubApi({
       'GET /api/cluster/nodes': () => nodes,
       'GET /api/agents/connected': [],
-      'GET /api/cluster/models': NO_MODELS,
+      [MODELS_FOR_NODES]: NO_MODELS,
       'POST /api/cluster/tokens': {
         status: 201,
         body: {
@@ -46,7 +47,7 @@ describe('Nodes', () => {
           command: 'sh /opt/yorath/installer/install.sh --join https://main yorath_join_x.-',
         },
       },
-      'POST /api/cluster/nodes/node-2/approve': () => {
+      'POST /api/cluster/nodes/by-id/n2/approve': () => {
         nodes = [MAIN, { ...PENDING, status: 'active' }]
         return { status: 200, body: nodes[1] }
       },
@@ -55,7 +56,10 @@ describe('Nodes', () => {
     expect(await screen.findByText('2 of 3 Community units')).toBeInTheDocument()
     expect(screen.getByText('awaiting approval')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Join a server' }))
-    expect(await screen.findByText(/install.sh --join https:\/\/main yorath_join_x/)).toBeInTheDocument()
+    expect(await screen.findByLabelText('Join command')).toHaveTextContent(
+      'install.sh --join https://main yorath_join_x',
+    )
+    expect(screen.getByRole('button', { name: 'Copy: Join command' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Approve node-2' }))
     await waitFor(() => expect(screen.queryByText('awaiting approval')).not.toBeInTheDocument())
     expect(screen.getAllByText('running').length).toBe(2)
@@ -79,6 +83,7 @@ describe('Nodes', () => {
       telegram_users: [],
       status: connected ? 'running' : null,
       node,
+      node_id: node === 'node-2' ? PENDING.id : null,
       status_detail: null,
       running_version: null,
       running_digest: null,
@@ -86,7 +91,7 @@ describe('Nodes', () => {
     })
     const api = stubApi({
       'GET /api/cluster/nodes': [MAIN, { ...PENDING, status: 'active' }],
-      'GET /api/cluster/models': NO_MODELS,
+      [MODELS_FOR_NODES]: NO_MODELS,
       'GET /api/agents/connected': [
         agent('openclaw', 'node-2'),
         agent('hermes', null),
@@ -113,7 +118,7 @@ describe('Nodes', () => {
         { ...PENDING, id: 'n3', name: 'node-3', status: 'active', last_seen_at: ago(5) },
       ],
       'GET /api/agents/connected': [],
-      'GET /api/cluster/models': NO_MODELS,
+      [MODELS_FOR_NODES]: NO_MODELS,
     })
     render(<Nodes />)
     const silent = await screen.findByRole('listitem', { name: 'Node node-2' })
@@ -133,7 +138,7 @@ describe('Nodes', () => {
     stubApi({
       'GET /api/cluster/nodes': [MAIN, worker, { ...worker, id: 'n3', name: 'node-3' }],
       'GET /api/agents/connected': [],
-      'GET /api/cluster/models': NO_MODELS,
+      [MODELS_FOR_NODES]: NO_MODELS,
     })
     render(<Nodes />)
     expect(await screen.findByText(/The Community limit is reached/)).toBeInTheDocument()
@@ -145,7 +150,7 @@ describe('Nodes', () => {
     const api = stubApi({
       'GET /api/cluster/nodes': [MAIN, active],
       'GET /api/agents/connected': [],
-      'GET /api/cluster/models': NO_MODELS,
+      [MODELS_FOR_NODES]: NO_MODELS,
       'POST /api/cluster/tokens': {
         status: 409,
         body: {
@@ -155,16 +160,16 @@ describe('Nodes', () => {
           },
         },
       },
-      'POST /api/cluster/nodes/node-2/revoke': { ...active, status: 'revoked' },
+      'POST /api/cluster/nodes/by-id/n2/revoke': { ...active, status: 'revoked' },
     })
     render(<Nodes />)
     await userEvent.click(await screen.findByRole('button', { name: 'Join a server' }))
     expect(await screen.findByText(/yorath node token/)).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Revoke node-2…' }))
-    expect(api.calls.some((c) => c.key.includes('revoke'))).toBe(false)
+    expect(api.calls.some((c) => c.key.endsWith('/revoke'))).toBe(false)
     await userEvent.click(screen.getByRole('button', { name: /Revoke node-2: the node's agents/ }))
     await waitFor(() =>
-      expect(api.calls.some((c) => c.key === 'POST /api/cluster/nodes/node-2/revoke')).toBe(true),
+      expect(api.calls.some((c) => c.key === 'POST /api/cluster/nodes/by-id/n2/revoke')).toBe(true),
     )
   })
 
@@ -179,6 +184,7 @@ describe('Nodes', () => {
     }
     const server = (name: string, model: string | null) => ({
       node: 'node-2',
+      node_id: gpuNode.id,
       server: name,
       gpus: [Number(name.slice(3))],
       gpu: 'NVIDIA A10',
@@ -194,7 +200,7 @@ describe('Nodes', () => {
         gpuNode,
       ],
       'GET /api/agents/connected': [],
-      'GET /api/cluster/models': {
+      [MODELS_FOR_NODES]: {
         models: [],
         servers: [server('gpu0', 'local/qwen3.5:9b'), server('gpu1', null)],
       },
@@ -207,6 +213,40 @@ describe('Nodes', () => {
     // the main node has no model server in this answer and allows every class: nothing extra is shown
     expect(screen.queryByLabelText('Model servers on main')).not.toBeInTheDocument()
     expect(screen.getAllByText(/^data: /).length).toBe(1)
+    api.assertAllAnswered()
+  })
+
+  it('stale approval targets its original registration and resources stay on their node ID', async () => {
+    let replaced = false
+    const fresh = { ...PENDING, id: 'replacement', overlay_ip: '10.88.0.3' }
+    const api = stubApi({
+      'GET /api/cluster/nodes': () =>
+        replaced ? [MAIN, { ...PENDING, status: 'revoked' }, fresh] : [MAIN, PENDING],
+      'GET /api/agents/connected': [
+        { name: 'openclaw', node: 'node-2', node_id: PENDING.id, connected: true, status: 'lost' },
+      ],
+      [MODELS_FOR_NODES]: {
+        models: [],
+        servers: [
+          { node: 'node-2', node_id: PENDING.id, server: 'gpu0', model: 'local/old' },
+          { node: 'node-2', node_id: fresh.id, server: 'gpu0', model: null },
+        ],
+      },
+      'POST /api/cluster/nodes/by-id/n2/approve': () => {
+        replaced = true
+        return { status: 409, body: { detail: { code: 'node_revoked', message: 'The node is revoked' } } }
+      },
+    })
+    render(<Nodes />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Approve node-2' }))
+    expect(await screen.findByText('The node is revoked')).toBeInTheDocument()
+    const old = await screen.findByRole('listitem', { name: 'Node node-2 (revoked)' })
+    const current = screen.getByRole('listitem', { name: 'Node node-2' })
+    expect(within(old).getByText('openclaw')).toBeInTheDocument()
+    expect(within(old).getByText('gpu0: local/old')).toBeInTheDocument()
+    expect(within(current).getByText('no agents')).toBeInTheDocument()
+    expect(within(current).getByText('gpu0: free')).toBeInTheDocument()
+    expect(within(current).getByText('awaiting approval')).toBeInTheDocument()
     api.assertAllAnswered()
   })
 })

@@ -1,6 +1,7 @@
 """Index and search on a live database with fake embeddings: the access filter comes before the query."""
 
 import uuid
+from dataclasses import dataclass
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -8,11 +9,14 @@ from sqlalchemy import func, select
 
 from tests.fixtures.corpus import DIM, OWNER, POLICY_MD, SECRET_MD, fake_vector
 from tests.fixtures.world import register_model
-from yorath.control.agents.loader import AgentCard
+from yorath.control.agents.loader import SlotKind, SlotSpec
+from yorath.control.deployments.bindings import Bindings, BoundSlot
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     AgentMode,
     Chunk,
+    DataAsset,
     DataClass,
     Document,
     DocumentStatus,
@@ -59,24 +63,46 @@ async def seed(session, make_app, tmp_path):
     return api, app, owner, policy_id, salaries_id
 
 
-def agent_with(data: list[str], max_class: str = "confidential") -> tuple[Agent, AgentCard]:
-    card = AgentCard.model_validate(
-        {
-            "name": "document-assistant",
-            "mode": "delegated",
-            "data": data,
-            "max_data_class": max_class,
-        }
-    )
+async def agent_with(
+    session, data: list[str], max_class: str = "confidential"
+) -> tuple[Agent, BoundSlot]:
+    """An agent whose slot ``docs`` is bound to the named sources of ``default``."""
+    ids = [
+        await session.scalar(
+            select(DataAsset.id).where(
+                DataAsset.namespace_id == DEFAULT_NAMESPACE_ID, DataAsset.name == n
+            )
+        )
+        for n in data
+    ]
+    spec = SlotSpec(kind=SlotKind.DATA, operations=["search"], max_class=DataClass(max_class))
     agent = Agent(name="document-assistant", display_name="DA", hosting=Hosting.MANAGED,
                   mode=AgentMode.DELEGATED, runtime_type_id=uuid.uuid7())  # fmt: skip
-    return agent, card
+    return agent, BoundSlot("docs", spec, assets=tuple(ids))
+
+
+@dataclass
+class Searcher:
+    """A search scope in Namespace ``default``: the principal, the agent and its bound slot."""
+
+    effective_principal: object
+    agent: Agent
+    slot: BoundSlot
+    namespace_id: uuid.UUID = DEFAULT_NAMESPACE_ID
+    principal_roles: frozenset[str] = frozenset()
+
+    @property
+    def bindings(self) -> Bindings:
+        return Bindings({self.slot.name: self.slot})
+
+    def audit_fields(self) -> dict:
+        return {"namespace_id": self.namespace_id}
 
 
 @pytest.fixture
 def pdp():
     p = CedarPDP()
-    p.load(combine(builtin_policies()))
+    p.load(DEFAULT_NAMESPACE_ID, combine(builtin_policies()))
     return p
 
 
@@ -120,33 +146,30 @@ async def test_search_filters_by_agent_and_class(make_app, session, tmp_path, pd
     api, app, owner, policy_id, salaries_id = await seed(session, make_app, tmp_path)
     params = app.state.manifest.rag.model_copy(update={"min_similarity": 0.2})  # bag of words
 
-    agent, card = agent_with(["team-docs", "hr-salaries"], max_class="confidential")
-    res = await search(session, pdp, FakeEmbed(), "how many vacation days can I carry over", principal=owner,
-                       agent=agent, card=card, params=params)  # fmt: skip
+    agent, slot = await agent_with(session, ["team-docs", "hr-salaries"], max_class="confidential")
+    res = await search(session, pdp, FakeEmbed(), "how many vacation days can I carry over",
+                       scope=Searcher(owner, agent, slot), slot=slot, journal=None, params=params)  # fmt: skip
     assert res.hits and res.hits[0].heading_path == "Vacation policy > Carryover"
     assert "56" in res.hits[0].text and res.max_data_class is DataClass.INTERNAL
-    # a restricted source above the confidential agent ceiling → deny already at the source level
+    # a restricted source above the confidential slot ceiling → deny already at the source level
     assert res.allowed_assets == ["team-docs"]
-    assert "agent-class-ceiling" in {d.name: d for d in res.denied}["hr-salaries"].reasons
+    assert {d.name: d for d in res.denied}["hr-salaries"].reasons == ["slot-class-ceiling"]
     # the salary does not get in even on an exact word
-    res = await search(session, pdp, FakeEmbed(), "Miller salary", principal=owner,
-                       agent=agent, card=card, params=params)  # fmt: skip
+    res = await search(session, pdp, FakeEmbed(), "Miller salary", scope=Searcher(owner, agent, slot),
+                       slot=slot, journal=None, params=params)  # fmt: skip
     assert all(h.asset_name != "hr-salaries" for h in res.hits)
 
-    # the source is not given to the agent → deny with a reason, no hits from it
-    agent2, card2 = agent_with(["team-docs"], max_class="restricted")
-    res = await search(session, pdp, FakeEmbed(), "Miller salary", principal=owner,
-                       agent=agent2, card=card2, params=params)  # fmt: skip
-    denied = {d.name: d for d in res.denied}
-    assert (
-        "hr-salaries" in denied and "agent-not-allowed-for-asset" in denied["hr-salaries"].reasons
-    )
+    # the source is not bound to the slot → not searched at all, not even denied
+    agent2, slot2 = await agent_with(session, ["team-docs"], max_class="restricted")
+    res = await search(session, pdp, FakeEmbed(), "Miller salary", scope=Searcher(owner, agent2, slot2),
+                       slot=slot2, journal=None, params=params)  # fmt: skip
+    assert [d.name for d in res.decisions] == ["team-docs"] and res.denied == []
     assert all(h.asset_name == "team-docs" for h in res.hits)
 
-    # the agent may use everything and the ceiling is restricted → the salary is found, result label restricted
-    agent3, card3 = agent_with(["team-docs", "hr-salaries"], max_class="restricted")
-    res = await search(session, pdp, FakeEmbed(), "Miller salary", principal=owner,
-                       agent=agent3, card=card3, params=params)  # fmt: skip
+    # both bound and the ceiling is restricted → the salary is found, result label restricted
+    agent3, slot3 = await agent_with(session, ["team-docs", "hr-salaries"], max_class="restricted")
+    res = await search(session, pdp, FakeEmbed(), "Miller salary", scope=Searcher(owner, agent3, slot3),
+                       slot=slot3, journal=None, params=params)  # fmt: skip
     assert res.hits[0].asset_name == "hr-salaries" and res.max_data_class is DataClass.RESTRICTED
 
     # a user without the role the source is given to → deny by user rights
@@ -165,9 +188,9 @@ async def test_search_filters_by_agent_and_class(make_app, session, tmp_path, pd
         pdp,
         FakeEmbed(),
         "carry over",
-        principal=guest,
-        agent=agent3,
-        card=card3,
+        scope=Searcher(guest, agent3, slot3),
+        slot=slot3,
+        journal=None,
         params=params,
     )
     assert res.hits == [] and all(not d.allowed for d in res.decisions)

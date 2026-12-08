@@ -52,7 +52,7 @@ coverage-map:             ## which invariants are covered by tests and mutations
 	cd core && uv run python -m tests.coverage_map
 
 lint:
-	cd core && uv run ruff format --check . && uv run ruff check . && uv run mypy src
+	cd core && uv run ruff format --check . ../connectors && uv run ruff check . ../connectors && uv run mypy src ../connectors/zammad/src
 	cd web && npm run lint --if-present && npx tsc -b  # tsc -b, as in the image build (erasableSyntaxOnly)
 
 check-manifest:

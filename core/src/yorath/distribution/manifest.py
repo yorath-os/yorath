@@ -31,6 +31,13 @@ class EgressSettings(_Strict):
     squid: str = "6.14"  # squid-openssl version in the yorath-egress image (change node-egress)
 
 
+class NamespaceGateway(_Strict):
+    """The image of the Namespace egress gateway (decision 51)."""
+
+    mitmproxy: str = "12.3.1"
+    python: str = "python:3.13-slim"
+
+
 class Runtimes(_Strict):
     codex_cli: str | None = None
     openclaw: str | None = None
@@ -149,6 +156,16 @@ class GatewaySettings(_Strict):
         default=120, gt=0, description="time to the first model event; then one retry"
     )
     tool_timeout_seconds: float = Field(default=60, gt=0)
+    tool_refresh_seconds: float = Field(
+        default=3600,
+        gt=0,
+        description="how often the contracts of external MCP servers are checked",
+    )
+    external_run_idle_seconds: float = Field(
+        default=900,
+        gt=0,
+        description="a run of an external workflow closes after this long without a call",
+    )
     max_output_tokens: int = Field(default=2048, ge=1, description="output limit of one call")
     retry_delay_seconds: float = Field(default=3, ge=0, description="pause before retrying a call")
     model_queue_max: int = Field(
@@ -170,11 +187,24 @@ class AgentLoopSettings(_Strict):
     )
 
 
+class ConnectorSpec(_Strict):
+    """An MCP server shipped with the distribution (deployment-api-and-helpdesk-slice): not
+    started by default; the owner starts its Compose profile and registers it as a Tool
+    Provider."""
+
+    image: str = Field(description="image name; the tag is the distribution version")
+    dockerfile: str = Field(description="path from the repository root")
+    profile: str = Field(description="Compose profile that starts it")
+    port: int = Field(ge=1, le=65535)
+    optional: bool = True
+
+
 class Manifest(_Strict):
     distribution: DistributionInfo
     images: Images
     runtimes: Runtimes
     egress: EgressSettings = EgressSettings()
+    namespace_gateway: NamespaceGateway = NamespaceGateway()
     models: Models
     ollama: OllamaLimits
     journal: JournalSettings = JournalSettings()
@@ -182,6 +212,7 @@ class Manifest(_Strict):
     gateway: GatewaySettings = GatewaySettings()
     agent_loop: AgentLoopSettings = AgentLoopSettings()
     connected_agents: dict[str, ConnectedAgentSpec] = {}
+    connectors: dict[str, ConnectorSpec] = {}
 
     @model_validator(mode="after")
     def _connected_addresses_unique(self) -> Manifest:

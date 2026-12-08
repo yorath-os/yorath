@@ -1,9 +1,10 @@
 """Mutation check of the main invariants (R10): break it, watch the test fail, roll back.
 
-    cd core && YORATH_DATABASE_URL=... uv run python -m tests.mutations
+    cd core && YORATH_DATABASE_URL=... uv run python -m tests.mutations [INV-… …]
 
 Each mutation changes one line of production code and runs the declared module. A surviving
-mutation means the test guards nothing. The result is appended to tests/invariants.md.
+mutation means the test guards nothing. The result is written to tests/invariants.md; with
+invariant ids only their mutations run and only their rows are replaced.
 """
 
 import os
@@ -28,6 +29,134 @@ class Mutation:
 
 
 MUTATIONS = [
+    Mutation(
+        "INV-EGR-4",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        "        if is_real_address(config, host, request.port):\n",
+        "        if False:\n",
+        "mode learn reaches the real address of a resource past the resource",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-EGR-2",
+        "src/yorath/control/egress/gateway.py",
+        '            out[name] = (value.split("?", 1)[0] if name == "path" else value)[:size]\n',
+        "            out[name] = value[:size]\n",
+        "the query string of a refused request, with the token in it, is written to the audit",
+        "tests/groups/test_egress_gateway_api.py",
+    ),
+    Mutation(
+        "INV-EGR-6",
+        "src/yorath/control/egress/gateway_router.py",
+        "    if namespace is not None and namespace != row.name:\n",
+        "    if False:\n",
+        "a gateway key that asks for another Namespace is served",
+        "tests/groups/test_egress_gateway_api.py",
+    ),
+    Mutation(
+        "INV-EGR-6",
+        "src/yorath/control/egress/gateway.py",
+        "        select(Namespace).where(Namespace.egress_key_hash == service.sha256(key))\n",
+        "        select(Namespace).order_by(Namespace.name).limit(1)\n",
+        "any value with the key prefix is taken for a gateway key",
+        "tests/groups/test_egress_gateway_api.py",
+    ),
+    Mutation(
+        "INV-EGR-1",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        '        if config.mode != "learn":\n            return _deny(NO_RESOURCE, write=write)\n',
+        "        pass\n",
+        "an address without a resource passes in mode enforce",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-EGR-2",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        "        return (TOKEN_WITHOUT_SECRET if holders or in_path else None), (), ()\n",
+        "        return None, (), ()\n",
+        "the Namespace token goes to a resource that has no secret",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-EGR-3",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        '    if resource.access == "read" and write:\n        return _deny(WRITE, resource, write)\n',
+        "",
+        "a write reaches a resource opened for reading",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-EGR-3",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        '                if self.resource.access == "read":\n',
+        "                if False:\n",
+        "a mail command that changes the mailbox reaches a read-only resource",
+        "tests/unit/test_nsgateway_mail.py",
+    ),
+    Mutation(
+        "INV-EGR-4",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        "        if is_private(host):\n            return _deny(ALWAYS, write=write)\n",
+        "",
+        "mode learn opens a private address",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-EGR-4",
+        "src/yorath/enforcement/nsgateway/rules.py",
+        "    if is_private(address) and not private_ok:\n        return ALWAYS\n",
+        "",
+        "a name that resolves to a private address is connected",
+        "tests/unit/test_nsgateway_rules.py",
+    ),
+    Mutation(
+        "INV-NS-1",
+        "src/yorath/enforcement/namespaces.py",
+        "    if scope.namespace_id is None or owner_ns == scope.namespace_id:\n        return row\n",
+        "    return row\n",
+        "resolve gives a resource of another Namespace",
+        "tests/groups/test_namespaces.py",
+    ),
+    Mutation(
+        "INV-NS-2",
+        "src/yorath/enforcement/namespaces.py",
+        "    live = [g for g in grants if g.revoked_at is None]\n",
+        "    live = list(grants)\n",
+        "a revoked grant still opens the source to search",
+        "tests/groups/test_namespaces.py",
+    ),
+    Mutation(
+        "INV-DEP-1",
+        "src/yorath/control/deployments/bindings.py",
+        "            return [OPERATION_TOOLS[o] for o in self.spec.operations] if self.assets else []\n",
+        "            return [OPERATION_TOOLS[o] for o in self.spec.operations]\n",
+        "a data slot without a bound source still gives its tools",
+        "tests/groups/test_deployments.py",
+    ),
+    Mutation(
+        "INV-DEP-1",
+        "src/yorath/enforcement/gateway/models.py",
+        "        if not model_allows(models, wanted):\n",
+        "        if False:\n",
+        "a model outside the binding of the model slot is called",
+        "tests/groups/test_gateway_models.py",
+    ),
+    Mutation(
+        "INV-DEP-2",
+        "src/yorath/enforcement/gateway/context.py",
+        "    if degraded:\n",
+        "    if False:\n",
+        "a degraded Deployment starts work",
+        "tests/groups/test_deployments.py",
+    ),
+    Mutation(
+        "INV-DEP-2",
+        "src/yorath/enforcement/gateway/context.py",
+        "    if namespace is None or not namespace.enabled:\n",
+        "    if namespace is None:\n",
+        "a disabled Namespace starts runs",
+        "tests/groups/test_deployments.py",
+    ),
     Mutation(
         "INV-CLS-1",
         "src/yorath/runtime/rag/search.py",
@@ -55,10 +184,18 @@ MUTATIONS = [
     Mutation(
         "INV-TOOL-1",
         "src/yorath/enforcement/gateway/tools.py",
+        "            return await self._denied(ctx, name, exc, details)\n",
+        "            raise\n",
+        "a tool outside the bound slots passes the slot check",
+        "tests/groups/test_gateway_tools.py",
+    ),
+    Mutation(
+        "INV-TOOL-2",
+        "src/yorath/enforcement/gateway/tools.py",
         "        if not decision.allowed:\n",
         "        if False:\n",
         "a PDP deny on use_tool is ignored",
-        "tests/groups/test_gateway_tools.py",
+        "tests/groups/test_web_search.py",
     ),
     Mutation(
         "INV-TOOL-2",
@@ -295,6 +432,125 @@ MUTATIONS = [
 ]
 
 
+MUTATIONS += [
+    Mutation(
+        "INV-CAT-1",
+        "src/yorath/control/deployments/service.py",
+        "    if op.state is OperationState.PENDING:\n",
+        "    if False:\n",
+        "a slot bound to an operation the owner has not confirmed activates",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CAT-1",
+        "src/yorath/control/tools/catalog.py",
+        "            state=OperationState.PENDING, name=tool.name,\n        )  # fmt: skip\n"
+        "        _take(op, tool, contract_version(tool.input_schema, tool.output_schema))\n",
+        "            state=OperationState.CONFIRMED, name=tool.name,\n        )  # fmt: skip\n"
+        "        _take(op, tool, contract_version(tool.input_schema, tool.output_schema))\n",
+        "a registered operation is callable without the owner's confirmation",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CAT-2",
+        "src/yorath/enforcement/gateway/tools.py",
+        "        if not provider.enabled:\n",
+        "        if False:\n",
+        "a call of a disabled provider reaches its server",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CAT-2",
+        "src/yorath/enforcement/gateway/tools.py",
+        "        if operation.state is OperationState.CONTRACT_CHANGED:\n",
+        "        if False:\n",
+        "an operation with an unconfirmed new contract is called",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CONN-1",
+        "src/yorath/enforcement/gateway/tools.py",
+        "                result = _redacted(result, prepared.handle)\n",
+        "                pass\n",
+        "a secret the server echoes reaches the model, trace and audit",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CONN-2",
+        "src/yorath/enforcement/gateway/tools.py",
+        "        if not connection.enabled:\n",
+        "        if False:\n",
+        "a call goes through a disabled Connection",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-CONN-2",
+        "src/yorath/enforcement/gateway/tools.py",
+        "        if connection.provider_id != provider.id or operation.name not in (\n",
+        "        if connection.provider_id != provider.id and operation.name not in (\n",
+        "a Connection runs an operation it does not allow",
+        "tests/groups/test_tool_catalog.py",
+    ),
+    Mutation(
+        "INV-DAPI-1",
+        "src/yorath/control/deployments/keys.py",
+        "        .where(DeploymentKey.key_hash == key_hash(token))\n",
+        "        .where(DeploymentKey.key_hash != key_hash(token))\n",
+        "a Deployment key is taken for the key of another Deployment",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-DAPI-1",
+        "src/yorath/enforcement/gateway/external.py",
+        "    if scope:\n",
+        "    if False:\n",
+        "a call that names a Namespace is served",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-DAPI-2",
+        "src/yorath/runtime/tools/search_docs.py",
+        "            withheld = [h for h in hits if h.data_class.rank > ceiling.rank]\n"
+        "            hits = [h for h in hits if h.data_class.rank <= ceiling.rank]\n",
+        "            withheld = []\n",
+        "a passage above the runtime ceiling is returned",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-DAPI-2",
+        "src/yorath/enforcement/gateway/external.py",
+        "    ctx.max_data_class_seen = higher(ctx.max_data_class_seen, assumed)\n",
+        "    pass\n",
+        "a model call by the key is checked with the class of what the run has seen",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-DAPI-3",
+        "src/yorath/enforcement/gateway/external.py",
+        "        if not claimed.fresh:\n",
+        "        if False:\n",
+        "a repeat with the same Idempotency-Key writes again",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-DAPI-3",
+        "src/yorath/enforcement/gateway/external.py",
+        '            else IdempotencyState.UNKNOWN if outcome == "unknown"\n',
+        '            else IdempotencyState.DONE if outcome == "unknown"\n',
+        "an outcome unknown after a timeout counts as done",
+        "tests/groups/test_deployment_api.py",
+    ),
+    Mutation(
+        "INV-ZAM-1",
+        "../connectors/zammad/src/yorath_zammad/server.py",
+        '    if ticket.get("group") != group:\n',
+        "    if False:\n",
+        "the connector acts on a ticket of another queue",
+        "tests/groups/test_zammad_connector.py",
+    ),
+]
+
+
 def run(target: str) -> tuple[bool, str]:
     r = subprocess.run(
         [
@@ -319,10 +575,12 @@ def run(target: str) -> tuple[bool, str]:
     return r.returncode != 0, name
 
 
-def main() -> int:
+def main(only: set[str] | None = None) -> int:
+    """``only``: run the mutations of these invariants and update their rows; the others stay."""
     rows = ["| Invariant | Mutation | File | Result |", "|---|---|---|---|"]
     survived = 0
-    for m in MUTATIONS:
+    chosen = [m for m in MUTATIONS if only is None or m.invariant in only]
+    for m in chosen:
         path = CORE / m.file
         original = path.read_text(encoding="utf-8")
         if original.count(m.old) < 1:
@@ -338,7 +596,15 @@ def main() -> int:
         print(f"{m.invariant}: {verdict}", flush=True)
         rows.append(f"| {m.invariant} | {m.what} | `{m.file}` | {verdict} |")
     doc = INVARIANTS_DOC.read_text(encoding="utf-8")
-    head = doc.split("<!-- mutations -->")[0]
+    head, _, table = doc.partition("<!-- mutations -->")
+    if only is not None:
+        # keep the recorded rows of the other invariants, replace the ones run now
+        kept = [
+            line
+            for line in table.strip().splitlines()[2:]
+            if line.split("|")[1].strip() not in only
+        ]
+        rows = rows[:2] + kept + rows[2:]
     INVARIANTS_DOC.write_text(
         head + "<!-- mutations -->\n\n" + "\n".join(rows) + "\n", encoding="utf-8"
     )
@@ -346,4 +612,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(set(sys.argv[1:]) or None))

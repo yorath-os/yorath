@@ -15,6 +15,7 @@ from tests.fixtures.world import post_and_leave, register_model, seed_chat
 from yorath.control.journal import AuditEvent, AuditEventType
 from yorath.control.journal.models import TraceSpan
 from yorath.control.model import (
+    DEFAULT_NAMESPACE_ID,
     Agent,
     AgentRevision,
     DataClass,
@@ -48,9 +49,12 @@ async def test_gateway_skips_content_when_asked(make_app, session, backends, tmp
     _, app = await seed_chat(session, make_app, tmp_path)
     backends.reply = [REPLY]
     owner = await session.scalar(select(User).where(User.role == "owner"))
-    agent, rev, card, body = await load_agent(session, "model-api", AGENTS_DIR)
+    agent, rev, card, body, deployment = await load_agent(
+        session, "model-api", AGENTS_DIR, DEFAULT_NAMESPACE_ID
+    )
     ctx = await open_context(
         session, app.state.journal, agent=agent, revision=rev, card=card, body=body,
+        deployment=deployment,
         actor=owner, effective_principal=owner, trigger=ExecutionTrigger.API,
     )  # fmt: skip
     ctx.record_content = record

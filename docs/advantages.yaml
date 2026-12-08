@@ -41,6 +41,7 @@ blocks:
       - Built-in agents can't send sensitive data out — Yorath closes the way out automatically. A connected agent's internet is cut with one switch.   # edit 2
       - Servers are split by trust level. Requests to models on your company's own servers and on rented cloud servers are kept apart — for example, confidential requests stay inside your organization, the rest can go anywhere. The control is built into the core.
       - Control of agents' internet access.
+      - Namespaces keep the data, agents, keys and journal of each team or client apart on one server; a source is shared by a grant, without a copy.
     link: { text: How enforcement works, href: /security/ }
     link2: { text: Read the white paper, href: /whitepaper/ }
 
